@@ -4,7 +4,7 @@ This file provides guidance to coding agents (Claude Code via the `CLAUDE.md` sy
 
 ## What this is
 
-A Docker image (`misioslav/expressvpn`) that runs the ExpressVPN 14.x Linux CLI (`expressvpnctl`) headless, so other containers can share its network namespace (`--net=container:expressvpn` / `network_mode: service:expressvpn`). Everything at runtime is Bash; there's no application code, test suite, or linter config in the repo. `README.md` is the user-facing spec for every env var, endpoint, and metric, so keep it in sync when behavior changes.
+A Docker image (`misioslav/expressvpn`) that runs the ExpressVPN 14.x Linux CLI (`expressvpnctl`) headless, so other containers can share its network namespace (`--net=container:expressvpn` / `network_mode: service:expressvpn`). Runtime is Bash scripts plus a standard-library Python control API (`files/control-server.py`). `README.md` is the user-facing spec for every env var, endpoint, and metric, so keep it in sync when behavior changes.
 
 ## Building
 
@@ -21,13 +21,17 @@ Running needs `--cap-add=NET_ADMIN --cap-add=SYS_PTRACE --device=/dev/net/tun` a
 
 ```bash
 ./lint.sh
+python3 -m unittest discover -s tests
+python3 -m unittest tests.test_control_server.AuthTests.test_toml_roles
 ```
 
-Runs pinned ShellCheck and Hadolint containers over every `*.sh`/`*.cgi` file and the `Dockerfile`; CI (`.github/workflows/lint.yml`) runs the same script, and both must pass clean. `files/dnsleaktest.sh` is vendored from macvk/dnsleaktest and deliberately excluded: its unquoted `${curl_interface}` relies on word splitting. Hadolint config is in `.hadolint.yaml` (DL3008 apt pinning is ignored). Silence a ShellCheck finding with an inline `# shellcheck disable=SCxxxx` only when the code is intentionally that way.
+The tests start the control server on a random local port with stub `expressvpnctl` and `cloudflare-speed-cli` executables on `PATH`, so they need no container or network.
+
+Runs pinned ShellCheck, Ruff, and Hadolint containers over every `*.sh`/`*.cgi` file, the Python code, and the `Dockerfile`; CI (`.github/workflows/lint.yml`) runs the same script plus the unit tests, and both must pass clean. `files/dnsleaktest.sh` is vendored from macvk/dnsleaktest and deliberately excluded: its unquoted `${curl_interface}` relies on word splitting. Hadolint config is in `.hadolint.yaml` (DL3008 apt pinning is ignored). Silence a ShellCheck finding with an inline `# shellcheck disable=SCxxxx` only when the code is intentionally that way.
 
 ## Architecture
 
-The Dockerfile is two-stage: the first stage compiles `microsocks` from source, and the final `debian:trixie-slim` stage installs the ExpressVPN `.run` universal installer (`--no-gui --sysvinit`), `cloudflare-speed-cli`, and runtime tools (busybox, socat, jq, iptables, python3 + tomli). All of `files/` is copied to `/expressvpn/` in the image, so scripts reference each other by absolute `/expressvpn/...` paths.
+The Dockerfile is two-stage: the first stage compiles `microsocks` from source, and the final `debian:trixie-slim` stage installs the ExpressVPN `.run` universal installer (`--no-gui --sysvinit`), `cloudflare-speed-cli`, and runtime tools (busybox, socat, jq, iptables, python3). All of `files/` is copied to `/expressvpn/` in the image, so scripts reference each other by absolute `/expressvpn/...` paths.
 
 ### Startup (`files/start.sh`, the ENTRYPOINT)
 
@@ -47,15 +51,13 @@ If a `command` is passed (e.g. `/bin/bash`), it runs *after* the supervisor star
 
 - **Failure flag:** the supervisor touches `/tmp/expressvpn/reconnect-failure.flag` after `RECONNECT_FAILURE_THRESHOLD` consecutive failed reconnects; `healthcheck.sh` treats its presence as unhealthy. The healthcheck also compares the VPN's public IP to `DDNS`/`IP` and forces a reconnect if they match (meaning traffic is leaking out the host IP).
 - **DNS whitelist chain:** `xvpn_dns_ip_exceptions` is ExpressVPN's own iptables chain. Network lock can rebuild the firewall on connect, so `ensure_dns_whitelist_position` re-inserts the jump at `OUTPUT 1` after every `wait_for_connection`.
-- **Region resolution:** `region_candidates` (duplicated in `start.sh` and `control-server.sh`) normalizes a region name and also tries a `-1` suffix. Change both copies together.
+- **Region resolution:** `region_candidates` (in `start.sh` and, as a Python port, in `control-server.py`) normalizes a region name and also tries a `-1` suffix. Change both together.
 - **Inbound ports:** with network lock on, metrics and control ports are opened with `allow_inbound_port` (an `iptables -I INPUT` rule).
 
 ### HTTP servers (no web framework)
 
-Both are hand-rolled HTTP/1.1 in Bash:
-
-- **Control API (`control-server.sh`)** runs a `socat TCP-LISTEN,fork` loop that re-execs itself with `--handle` once per connection. `handle_connection` parses the request line, headers, and body; `handle_http_request` routes on a `"METHOD /path"` case statement. Adding an endpoint means a new case there plus a handler function that prints JSON (built with `jq -n`). Auth roles come from the TOML at `AUTH_CONFIG`, parsed by an embedded Python `tomllib`/`tomli` snippet and reloaded when the file's mtime changes. If the file is absent, a single role can come from `CONTROL_AUTH_*` env vars. Roles authorize by an exact `"METHOD /path"` string or `*`.
-- **Metrics (`metrics.cgi`)** is a CGI script served by `busybox httpd` from `/expressvpn/www`. If httpd can't bind, `start.sh` falls back to socat + `metrics-server.sh`, which runs the same CGI and strips its two header lines. Counters persist across scrapes in `/tmp/expressvpn-metrics.state`, guarded by a `mkdir`-based lock. The Grafana dashboard in `example/` depends on the metric names.
+- **Control API (`control-server.py`)** is a standard-library `ThreadingHTTPServer` (Python 3.11+ for `tomllib`; no pip dependencies). `start.sh` launches it in the background and its logs go to the container log. `ROUTES` maps `"METHOD /path"` to a handler returning `(status, payload)`; add an endpoint there. Auth runs before any route lookup or body read. Roles come from the TOML at `AUTH_CONFIG`, reloaded when the file changes, or, if the file is absent, a single role from `CONTROL_AUTH_*` env vars. A config that fails to parse or defines no roles fails closed (500). Roles authorize by an exact `"METHOD /path"` string or `*`. `Content-Length` must be plain digits up to 64 KiB, and open connections are capped at 32. External commands always run as argument lists, never through a shell.
+- **Metrics (`metrics.cgi`)** is still hand-rolled in Bash: a CGI script served by `busybox httpd` from `/expressvpn/www`. If httpd can't bind, `start.sh` falls back to socat + `metrics-server.sh`, which runs the same CGI and strips its two header lines. Counters persist across scrapes in `/tmp/expressvpn-metrics.state`, guarded by a `mkdir`-based lock. The Grafana dashboard in `example/` depends on the metric names.
 
 `dnsleaktest.sh` is vendored from macvk/dnsleaktest and backs `GET /v1/dnsleak`.
 

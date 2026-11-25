@@ -5,3 +5,4 @@ docker-compose.yml
 .gitignore
 .github
 .gitattributes
+**/__pycache__

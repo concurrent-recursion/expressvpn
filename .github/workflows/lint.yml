@@ -1,8 +1,11 @@
-name: Lint
+name: Lint and test
 
 on:
   push:
   pull_request:
+
+permissions:
+  contents: read
 
 jobs:
   lint:
@@ -10,3 +13,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: ./lint.sh
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: python -m unittest discover -s tests -v

@@ -68,7 +68,6 @@ RUN set -eux; \
         busybox \
         socat \
         python3 \
-        python3-tomli \
         xz-utils; \
     curl -fsSL "${EXPRESSVPN_RUN_URL}" -o /tmp/expressvpn.run; \
     curl -fsSL "${EXPRESSVPN_RUN_URL}.asc" -o /tmp/expressvpn.run.asc; \
