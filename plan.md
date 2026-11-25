@@ -20,14 +20,15 @@ Reachable from the LAN when port 8000 is published, and from every container sha
 
 `control-server.py` (`check_auth`, like the old `control-server.sh:239`) allows every request when no roles are configured. Both README examples set `CONTROL_SERVER=on` without auth.
 
-- [ ] Refuse to start the control server with no roles unless `CONTROL_AUTH_TYPE=none` is set explicitly
-- [ ] Update README examples to show auth configured
+- [x] Refuse to start the control server with no roles unless `CONTROL_AUTH_TYPE=none` is set explicitly
+- [x] Refuse unusable env roles (unknown type, missing credentials); roles files with them fail closed
+- [x] Update README examples to show auth configured, with an upgrade note
 
 ### 3. Opened ports also accept traffic from the VPN tunnel
 
 `allow_inbound_port` (`files/start.sh:370`) inserts `iptables -I INPUT -p tcp --dport <port> -j ACCEPT` with no interface match, so metrics and control ports accept traffic arriving on `tun0`.
 
-- [ ] Add `! -i tun+` to the rule
+- [x] Add `! -i tun+` to the rule
 
 ## Phase 2: Supply chain and secrets
 
@@ -35,16 +36,16 @@ Reachable from the LAN when port 8000 is published, and from every container sha
 
 `Dockerfile:9` clones microsocks from the tip of its default branch. `Dockerfile:81` pipes cloudflare-speed-cli's `install.sh` from `main` into `sh`.
 
-- [ ] Pin microsocks to a release tag or commit SHA
-- [ ] Download a fixed cloudflare-speed-cli release and verify its SHA-256
+- [x] Pin microsocks to a commit SHA (`MICROSOCKS_COMMIT`, checked after checkout)
+- [x] Download a fixed cloudflare-speed-cli release and verify its SHA-256 (`CLOUDFLARE_SPEED_CLI_VERSION` / `_SHA256`)
 
 ### 5. Activation code in the environment
 
 `CODE` is visible in `docker inspect` and inherited by every child process (control server, microsocks, speed test).
 
-- [ ] Support `CODE_FILE` for Docker secrets
-- [ ] Unset `CODE` after activation so child processes don't inherit it
-- [ ] Document `CODE_FILE` in the README
+- [x] Support `CODE_FILE` for Docker secrets (default `/run/secrets/expressvpn_code`, preferred over `CODE`)
+- [x] Unset `CODE` after activation so child processes don't inherit it
+- [x] Document `CODE_FILE` in the README
 
 ## Phase 3: Reliability
 
@@ -52,27 +53,27 @@ Reachable from the LAN when port 8000 is published, and from every container sha
 
 `check_connected` and `connect_region` (`start.sh:143,165`) call `expressvpnctl` with no timeout. If the daemon hangs, the supervisor blocks forever and never sets the failure flag, and the healthcheck stays healthy when `DDNS`/`IP` aren't set.
 
-- [ ] Wrap supervisor `expressvpnctl` calls in `timeout`
-- [ ] Have the healthcheck check connection state directly instead of relying only on the failure flag
+- [x] Wrap supervisor `expressvpnctl` calls in `timeout` (5s for state checks, `CONNECT_TIMEOUT=120` for connects)
+- [x] Have the healthcheck check connection state directly instead of relying only on the failure flag
 
 ### 7. Metrics counters can freeze for good
 
 The `mkdir` lock in `files/metrics.cgi:26` is removed by an EXIT trap. A scrape killed by SIGKILL leaves the lock behind, and counters stop updating until restart.
 
-- [ ] Clear locks older than about 60 seconds
+- [x] Clear locks older than about 60 seconds
 
 ### 8. Too many requests can exhaust the container, and requests aren't logged
 
 `socat … fork` starts an unlimited number of bash processes. The old control server's stderr also went to `/dev/null`.
 
 - [x] Control server: open connections capped at 32, 30-second socket timeout
-- [ ] Add `max-children=` to the metrics fallback's socat listener
+- [x] Add `max-children=16` to the metrics fallback's socat listener (the primary `busybox httpd` has no equivalent option)
 - [x] Control server logs go to the container log
 
 ## Phase 4: Build and housekeeping
 
-- [ ] Move `COPY files/` after the install `RUN` so script edits don't re-download the installer
+- [x] Move `COPY files/` after the install `RUN` so script edits don't re-download the installer
 - [x] Drop `python3-tomli` (Python 3.13 ships `tomllib`)
-- [ ] Drop `psmisc` after confirming nothing needs it
+- [x] Drop `psmisc` from our package list (ExpressVPN's installer still installs it as its own dependency)
 - [x] Add `permissions: contents: read` to `.github/workflows/lint.yml`
-- [ ] Treat an empty `DDNS=` as unset in `files/healthcheck.sh`
+- [x] Treat an empty `DDNS=` as unset (done in the Python rewrite, `files/healthcheck.py`)

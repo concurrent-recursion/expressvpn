@@ -94,8 +94,9 @@ services:
       - 1080:1080 # socks5 (optional)
       - 8000:8000 # control server (optional)
       - 9797:9797 # metrics (optional)
+    secrets:
+      - expressvpn_code # or set CODE in environment instead
     environment:
-      - CODE=code
       - SERVER=smart
       - PROTOCOL=lightwayudp
       - ALLOW_LAN=true
@@ -121,6 +122,10 @@ services:
     stdin_open: true
     tty: true
     command: /bin/bash
+
+secrets:
+  expressvpn_code:
+    file: ./expressvpn_code.txt # contains only the activation code
 ```
 
 > **Note:** `start.sh` now begins the supervision loop before honoring an overridden `command`, so any custom wrappers (DNS sync, routing scripts, etc.) can still run while the loop keeps reconnecting the VPN and exposing health failures when the tunnel stays down.
@@ -131,7 +136,8 @@ Environment variables (defaults shown):
 
 | ENV | Description | Default |
 | :--- | :--- | :---: |
-| CODE | ExpressVPN activation code | code |
+| CODE | ExpressVPN activation code, used when no secret file is available (see [Activation code](#activation-code)) | (empty) |
+| CODE_FILE | File holding the activation code | /run/secrets/expressvpn_code |
 | SERVER | Region ID or `smart` | smart |
 | PROTOCOL | VPN protocol | lightwayudp |
 | CONNECTION_CHECK_INTERVAL | Seconds between supervision loop checks | 30 |
@@ -139,7 +145,7 @@ Environment variables (defaults shown):
 | NETWORK | Network Lock (`on`/`off`) | on |
 | ALLOW_LAN | Allow LAN access while Network Lock is on | true |
 | LAN_CIDR | Comma-separated LAN CIDRs for return routes | (empty) |
-| WHITELIST_DNS | Comma-separated DNS servers to allow via iptables | (empty) |
+| WHITELIST_DNS | Comma-separated DNS servers to allow via iptables (UDP and TCP port 53) | (empty) |
 | DDNS | Domain to compare with ExpressVPN public IP for healthcheck | (empty) |
 | IP | Static IP to compare with ExpressVPN public IP for healthcheck | (empty) |
 | BEARER | ipinfo.io bearer token (healthcheck and `/v1/ip`) | (empty) |
@@ -161,12 +167,33 @@ Environment variables (defaults shown):
 | SOCKS_AUTH_ONCE | Cache auth by IP (`true`/`false`) | false |
 | SOCKS_LOGS | Enable microsocks logs (`true`/`false`) | true |
 
+### Activation code
+
+The container reads the activation code from a file first, and falls back to the `CODE` environment variable:
+
+1. The file at `CODE_FILE`, which defaults to `/run/secrets/expressvpn_code`. That's where Docker Compose mounts a secret named `expressvpn_code`, as in the [Docker Compose](#docker-compose) example. Surrounding whitespace and newlines are ignored.
+2. `CODE`, when the file doesn't exist, can't be read, or is empty. The log says why it fell back.
+
+A secret keeps the code out of `docker inspect`. Either way, the container removes `CODE` and `CODE_FILE` from its environment once activation finishes, so the control server, SOCKS proxy and metrics server never see them.
+
+Plain `docker run` has no secrets, but bind-mounting the file works the same way:
+
+```bash
+docker run \
+  --volume=/path/to/expressvpn_code.txt:/run/secrets/expressvpn_code:ro \
+  ...
+```
+
 ### Supervision failure flag
 
 The supervision loop writes `/tmp/expressvpn/reconnect-failure.flag` when
 `RECONNECT_FAILURE_THRESHOLD` consecutive reconnect attempts fail. The
 built-in healthcheck reads that flag and reports `/fail`, which makes Docker
 mark the container as unhealthy until the VPN reconnects and clears the flag.
+
+### Reconnect region
+
+When the VPN drops, the supervision loop reconnects to the region last chosen through the control server: a successful `POST /v1/connect`, `PUT /v1/vpn/status` with `running`, or a region change through `POST /v1/vpn/settings`. The healthcheck uses the same region when it reconnects after detecting a leak. Until a region is chosen that way, and after every container restart, it reconnects to `SERVER`.
 
 ### Pausing
 
@@ -201,6 +228,8 @@ Enable the SOCKS5 proxy with:
 - Optional auth: set both `SOCKS_USER` and `SOCKS_PASS`
 - Optional whitelist: `SOCKS_WHITELIST=ip1,ip2`
 - Optional cache: `SOCKS_AUTH_ONCE=true`
+
+The proxy runs as the unprivileged user `expressvpn-socks` (uid and gid 912), so `SOCKS_PORT` must be at or above the container's unprivileged port limit (`net.ipv4.ip_unprivileged_port_start`, which Docker sets to 0 by default).
 
 ## Control Server API
 
@@ -259,6 +288,8 @@ apikey = "your-secret-api-key"
 ```
 
 Each role's `auth` is `basic` (needs `username` and `password`), `apikey` (needs `apikey`), or `none`. If the file can't be parsed or a role is missing what its `auth` type needs, every request gets a `500` and the reason is logged. Fix the file and the server picks it up without a restart.
+
+The control server runs as the unprivileged user `expressvpn-api` (uid and gid 911), so the roles file must be readable by that user. A file mounted with mode `0644` works. For a stricter mode, `chown 911` it on the host. If the file isn't readable, the container logs a warning at startup and every request gets a `500`.
 
 If the config file is missing, a single role can be defined via environment variables:
 
@@ -319,6 +350,7 @@ Enable metrics with:
 
 Metrics are served on `/metrics.cgi` (or `/metrics`) at the configured port.
 If the embedded `httpd` cannot bind the port, a socat fallback server is started.
+Both run as the unprivileged user `expressvpn-metrics` (uid and gid 913), with the same port rule as the SOCKS proxy.
 
 ### Exported metrics
 
@@ -414,7 +446,9 @@ The container healthcheck runs every 2 minutes.
 - Optional `BEARER` (ipinfo.io token) improves reliability.
 - Optional `HEALTHCHECK` posts status to healthchecks.io.
 
-The healthcheck fails when the VPN isn't connected, or when the supervision loop has flagged repeated reconnect failures. When the VPN is [paused](#pausing), it passes without checking anything and sends nothing to healthchecks.io.
+The healthcheck fails when the VPN isn't connected, or when the supervision loop has flagged repeated reconnect failures. With `DDNS` (which takes precedence) or `IP` set, it also fails when the public IP matches it, meaning traffic isn't going through the VPN, and starts a reconnect to `SERVER` in the background. An empty `DDNS` counts as unset. Every result is reported to healthchecks.io when `HEALTHCHECK` is set. When the VPN is [paused](#pausing), it passes without checking anything and sends nothing to healthchecks.io.
+
+All its steps share an 8.5-second budget, so it finishes inside Docker's 10-second healthcheck timeout even when the daemon, DNS or ipinfo.io is slow.
 
 ## DNS Leak Check
 
@@ -468,6 +502,17 @@ Shell scripts are checked with ShellCheck and the Dockerfile with Hadolint, both
 
 ```bash
 ./lint.sh
+```
+
+### SBOM
+
+Every CI build produces an SPDX software bill of materials for the image, saved as the run's `expressvpn.spdx.json` artifact. Syft finds the Debian packages and the Go modules inside ExpressVPN's binaries. A second step then adds what Syft can't see: ExpressVPN itself, microsocks, cloudflare-speed-cli, the Qt, ICU, OpenVPN, Unbound and shadowsocks-libev that ExpressVPN bundles, and the Rust crates compiled into ExpressVPN's Lightway client and cloudflare-speed-cli. Their versions are read from the built image.
+
+The image only keeps the parts of ExpressVPN a headless container uses. The build removes the GUI, its libraries, the browser, support and AI helpers, and ExpressVPN's bundled OpenSSL, so its programs use Debian's patched OpenSSL instead. It also removes the installation and tracking IDs the installer leaves behind, so each container gets its own. To generate one locally:
+
+```bash
+docker buildx build --platform linux/amd64 --load -t expressvpn:local .
+sbom/generate.sh expressvpn:local expressvpn.spdx.json
 ```
 
 ## Download

@@ -26,10 +26,10 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Generate SBOM
-        uses: anchore/sbom-action@v0.24.4
+        run: sbom/generate.sh expressvpn:ci expressvpn.spdx.json
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@v7
         with:
-          image: expressvpn:ci
-          syft-version: v1.57.2
-          format: spdx-json
-          output-file: expressvpn.spdx.json
-          artifact-name: expressvpn.spdx.json
+          name: expressvpn.spdx.json
+          path: expressvpn.spdx.json

@@ -118,6 +118,7 @@ class ControlServerTestCase(unittest.TestCase):
         for name, value in {
             "RESOLV_CONF": str(self.resolv),
             "PAUSE_FLAG": str(self.tmp / "expressvpn" / "paused"),
+            "REGION_FILE": str(self.tmp / "expressvpn" / "region"),
             "log": lambda message: None,
         }.items():
             patch = unittest.mock.patch.object(control_server, name, value)
@@ -366,6 +367,43 @@ class PauseTests(ControlServerTestCase):
         self.assertFalse(self.paused())
 
 
+class ReconnectRegionTests(ControlServerTestCase):
+    def remembered(self):
+        path = self.tmp / "expressvpn" / "region"
+        return path.read_text() if path.exists() else None
+
+    def test_connect_remembers_resolved_region(self):
+        with self.serve() as port:
+            self.request(port, "POST", "/v1/connect", {"server": "usa-new-york"})
+        self.assertEqual(self.remembered(), "usa-new-york-1\n")
+
+    def test_failed_connect_keeps_previous_region(self):
+        with self.serve() as port:
+            self.request(port, "POST", "/v1/connect", {"server": "uk-london"})
+            self.request(port, "POST", "/v1/connect", {"server": "atlantis"})
+        self.assertEqual(self.remembered(), "uk-london\n")
+
+    def test_settings_region_change_is_remembered(self):
+        with self.serve() as port:
+            self.request(port, "POST", "/v1/vpn/settings", {"region": "uk london"})
+        self.assertEqual(self.remembered(), "uk-london\n")
+
+    def test_gluetun_start_uses_remembered_region(self):
+        (self.tmp / "expressvpn").mkdir()
+        (self.tmp / "expressvpn" / "region").write_text("uk-london\n")
+        with self.serve() as port:
+            self.request(port, "PUT", "/v1/vpn/status", {"status": "running"})
+            for _ in range(50):
+                if "connect uk-london" in self.ctl_calls():
+                    break
+                time.sleep(0.1)
+        self.assertIn("connect uk-london", self.ctl_calls())
+
+    def test_unwritable_region_file_does_not_break_connect(self):
+        with unittest.mock.patch.object(control_server, "REGION_FILE", "/proc/not-writable/region"), self.serve() as port:
+            self.assertTrue(self.request(port, "POST", "/v1/connect", {"server": "uk-london"})[1]["success"])
+
+
 class StartupTests(ControlServerTestCase):
     def startup_problem(self, environ, config=None):
         return control_server.AuthConfig(str(config or self.tmp / "missing.toml"), environ).startup_problem()
@@ -380,6 +418,22 @@ class StartupTests(ControlServerTestCase):
         self.assertIn("username and password", self.startup_problem({"CONTROL_AUTH_TYPE": "basic"}))
         self.assertIn("needs a key", self.startup_problem({"CONTROL_AUTH_TYPE": "api_key"}))
         self.assertIn("unknown auth type", self.startup_problem({"CONTROL_AUTH_TYPE": "token"}))
+
+    def test_unreadable_config_starts_and_fails_closed(self):
+        locked = self.tmp / "locked"
+        locked.mkdir()
+        config = locked / "config.toml"
+        config.write_text('[[roles]]\nauth = "apikey"\napikey = "k"\n')
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        if os.access(config, os.R_OK):
+            self.skipTest("running as root, so permissions are not enforced")
+        self.assertIsNone(self.startup_problem({}, config))
+        with self.serve(config) as port:
+            self.assertEqual(
+                self.request(port, "GET", "/v1/health", headers={"X-API-Key": "k"})[:2],
+                (500, {"error": "Authentication configuration invalid"}),
+            )
 
     def test_starts_with_usable_auth(self):
         self.assertIsNone(self.startup_problem({"CONTROL_AUTH_TYPE": "none"}))

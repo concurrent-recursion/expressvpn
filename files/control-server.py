@@ -14,6 +14,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import tomllib
 import traceback
@@ -37,6 +38,7 @@ RESOLV_CONF = "/etc/resolv.conf"
 DNSLEAK_SCRIPT = "/expressvpn/dnsleaktest.sh"
 SPEEDTEST_BIN = "cloudflare-speed-cli"
 PAUSE_FLAG = "/tmp/expressvpn/paused"
+REGION_FILE = "/tmp/expressvpn/region"
 
 
 def log(message):
@@ -240,8 +242,13 @@ class AuthConfig:
             return self._roles
 
     def startup_problem(self):
-        """Reason the server must not start, or None. A broken roles file is not one: it can be fixed live."""
-        if os.path.exists(self.path):
+        """Reason the server must not start, or None. A broken or unreadable roles file is not one: it can be fixed live."""
+        try:
+            os.stat(self.path)
+            return None
+        except FileNotFoundError:
+            pass
+        except OSError:
             return None
         if not self.env_roles:
             return (
@@ -388,6 +395,7 @@ def update_vpn_settings(body):
         if resolved:
             applied.append("region")
             region = resolved
+            remember_region(resolved)
         else:
             errors.append("region")
     if allow_lan:
@@ -519,11 +527,39 @@ def get_health(_body):
     return 200, {"status": "ok", "timestamp": timestamp()}
 
 
+def remember_region(region):
+    """start.sh's supervisor and the healthcheck reconnect to this region instead of SERVER."""
+    directory = os.path.dirname(REGION_FILE)
+    temp_path = None
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with tempfile.NamedTemporaryFile("w", dir=directory, prefix=".region-", delete=False) as handle:
+            temp_path = handle.name
+            handle.write(f"{region}\n")
+        os.chmod(temp_path, 0o644)
+        os.replace(temp_path, REGION_FILE)
+    except OSError as exc:
+        log(f"Unable to record {region} as the region to reconnect to: {exc}")
+        if temp_path:
+            with contextlib.suppress(OSError):
+                os.remove(temp_path)
+
+
+def remembered_region():
+    try:
+        with open(REGION_FILE, encoding="utf-8") as handle:
+            region = handle.readline().strip()
+    except OSError:
+        return ""
+    return region if re.fullmatch(r"[a-z0-9][a-z0-9-]*", region) else ""
+
+
 def connect_region(server):
     success, message = False, ""
     for candidate in region_candidates(server or "smart"):
         success, message = ctl(["connect", candidate], CTL_CONNECT_TIMEOUT)
         if success:
+            remember_region(candidate)
             return True, message, candidate
     return False, message, ""
 
@@ -552,7 +588,7 @@ def set_vpn_status(body):
         success, message = pause_and_disconnect()
         return (200, {"outcome": "stopped"}) if success else (500, {"error": message or "Disconnect failed"})
     if status == "running":
-        region = ctl_get("region") or os.environ.get("SERVER", "smart")
+        region = remembered_region() or ctl_get("region") or os.environ.get("SERVER", "smart")
         set_paused(False)
         threading.Thread(target=connect_in_background, args=(region,), daemon=True).start()
         return 200, {"outcome": "connecting"}

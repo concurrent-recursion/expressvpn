@@ -7,6 +7,27 @@ log() {
 
 CONNECT_TIMEOUT=120
 PAUSE_FLAG="/tmp/expressvpn/paused"
+REGION_FILE="/tmp/expressvpn/region"
+DEFAULT_CODE_FILE="/run/secrets/expressvpn_code"
+CONTROL_USER="expressvpn-api"
+SOCKS_RUN_USER="expressvpn-socks"
+METRICS_RUN_USER="expressvpn-metrics"
+METRICS_STATE_FILE="/tmp/expressvpn-metrics.state"
+METRICS_STATE_LOCK="/tmp/expressvpn-metrics.lock"
+
+as_user() {
+    local user="$1"
+    shift
+    setpriv "--reuid=${user}" "--regid=${user}" --init-groups --no-new-privs "$@"
+}
+
+warn_if_privileged_port() {
+    local port="$1" name="$2" unprivileged_start
+    unprivileged_start=$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start 2>/dev/null || echo 1024)
+    if (( port < unprivileged_start )); then
+        log "Warning: ${name} port ${port} is below ${unprivileged_start}, the lowest port an unprivileged process may bind here; it will fail to start. Use a port of ${unprivileged_start} or higher."
+    fi
+}
 
 trim() {
     sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
@@ -54,10 +75,30 @@ wait_for_daemon() {
     wait_for_condition 60 2 check_daemon
 }
 
+resolve_activation_code() {
+    local secret_file="${CODE_FILE:-${DEFAULT_CODE_FILE}}"
+    local from_file
+
+    if [[ -f "${secret_file}" && -r "${secret_file}" ]]; then
+        from_file=$(trim < "${secret_file}")
+        if [[ -n "${from_file}" ]]; then
+            log "Using the activation code from ${secret_file}." >&2
+            printf '%s' "${from_file}"
+            return 0
+        fi
+        log "Activation code file ${secret_file} is empty; falling back to CODE." >&2
+    elif [[ -n "${CODE_FILE:-}" ]]; then
+        log "CODE_FILE is set to ${CODE_FILE}, but that file can't be read; falling back to CODE." >&2
+    fi
+
+    printf '%s' "${CODE:-}"
+}
+
 activate_account() {
-    local output
-    if [[ -z ${CODE:-} ]]; then
-        log "Activation code is required (CODE)."
+    local output code
+    code=$(resolve_activation_code)
+    if [[ -z ${code} ]]; then
+        log "Activation code is required: mount a secret at ${CODE_FILE:-${DEFAULT_CODE_FILE}} or set CODE."
         exit 1
     fi
     if ! wait_for_daemon; then
@@ -66,7 +107,7 @@ activate_account() {
     fi
     local code_file
     code_file=$(mktemp)
-    printf '%s' "${CODE}" >"${code_file}"
+    printf '%s' "${code}" >"${code_file}"
     if ! output=$(expressvpnctl --timeout 60 login "${code_file}" 2>&1); then
         rm -f "${code_file}"
         if grep -qi "Already logged into account" <<<"$output"; then
@@ -244,9 +285,13 @@ apply_dns_whitelist() {
     fi
 
     dns_list="${dns_list//,/ }"
+    local proto
     for addr in $dns_list; do
-        iptables -A xvpn_dns_ip_exceptions -d "${addr}"/32 -p udp -m udp --dport 53 -j ACCEPT
-        log "Allowing DNS server traffic in iptables: ${addr}"
+        for proto in udp tcp; do
+            iptables -C xvpn_dns_ip_exceptions -d "${addr}"/32 -p "${proto}" -m "${proto}" --dport 53 -j ACCEPT >/dev/null 2>&1 \
+                || iptables -A xvpn_dns_ip_exceptions -d "${addr}"/32 -p "${proto}" -m "${proto}" --dport 53 -j ACCEPT
+        done
+        log "Allowing DNS server traffic (UDP and TCP port 53) in iptables: ${addr}"
     done
 }
 
@@ -296,8 +341,9 @@ start_socks_proxy() {
     fi
 
     args+=("-i" "${SOCKS_IP:-0.0.0.0}" "-p" "${SOCKS_PORT:-1080}")
-    log "Starting microsocks on ${SOCKS_IP:-0.0.0.0}:${SOCKS_PORT:-1080}"
-    microsocks "${args[@]}" &
+    warn_if_privileged_port "${SOCKS_PORT:-1080}" "SOCKS"
+    log "Starting microsocks on ${SOCKS_IP:-0.0.0.0}:${SOCKS_PORT:-1080} as ${SOCKS_RUN_USER}"
+    as_user "${SOCKS_RUN_USER}" microsocks "${args[@]}" &
 }
 
 start_metrics_fallback() {
@@ -305,9 +351,9 @@ start_metrics_fallback() {
     local path="$2"
     local listen_addr="TCP-LISTEN:${port},reuseaddr,fork,max-children=16"
     local exec_cmd
-    printf -v exec_cmd 'env METRICS_EXPECTED_PATH=%q /expressvpn/metrics-server.sh' "$path"
-    log "Starting metrics fallback server on port ${port} via socat"
-    socat -T30 "${listen_addr}" EXEC:"${exec_cmd}",pipes >>/tmp/metrics-socat.log 2>&1 &
+    printf -v exec_cmd 'env METRICS_EXPECTED_PATH=%q bash /expressvpn/metrics-server.sh' "$path"
+    log "Starting metrics fallback server on port ${port} via socat as ${METRICS_RUN_USER}"
+    as_user "${METRICS_RUN_USER}" socat -T30 "${listen_addr}" EXEC:"${exec_cmd}",pipes >>/tmp/metrics-socat.log 2>&1 &
     local socat_pid=$!
     sleep 1
     if ! kill -0 "${socat_pid}" 2>/dev/null; then
@@ -345,17 +391,22 @@ start_metrics_exporter() {
 *.cgi:/bin/bash
 EOF
 
-    log "Starting metrics exporter on port ${port} path ${path}"
+    # /tmp survives `docker restart`, so state from an older root-run exporter must be handed over.
+    rmdir "${METRICS_STATE_LOCK}" 2>/dev/null || true
+    if [[ -e "${METRICS_STATE_FILE}" ]]; then
+        chown "${METRICS_RUN_USER}:${METRICS_RUN_USER}" "${METRICS_STATE_FILE}"
+    fi
+
+    warn_if_privileged_port "${port}" "Metrics"
+    log "Starting metrics exporter on port ${port} path ${path} as ${METRICS_RUN_USER}"
     local err_log="/tmp/metrics-httpd.log"
     rm -f "${err_log}"
-    busybox httpd -f -p "0.0.0.0:${port}" -h /expressvpn/www -c /expressvpn/www/httpd.conf >"${err_log}" 2>&1 &
+    as_user "${METRICS_RUN_USER}" busybox httpd -f -p "0.0.0.0:${port}" -h /expressvpn/www -c /expressvpn/www/httpd.conf >"${err_log}" 2>&1 &
     local httpd_pid=$!
     sleep 1
     if ! kill -0 "${httpd_pid}" 2>/dev/null; then
         log "Metrics exporter failed to start (see ${err_log}): $(cat "${err_log}" 2>/dev/null)"
-        local unpriv_port_start
-        unpriv_port_start=$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start 2>/dev/null || echo 1024)
-        log "Hint: ensure METRICS_PORT is >= ${unpriv_port_start}, run with CAP_NET_BIND_SERVICE, or start the container with '--security-opt seccomp=unconfined'."
+        log "Hint: if this is a seccomp or port problem, start the container with '--security-opt seccomp=unconfined' or pick another METRICS_PORT."
         start_metrics_fallback "${port}" "${path}"
     fi
     allow_inbound_port "${port}"
@@ -366,8 +417,21 @@ start_control_server() {
         return
     fi
 
-    log "Starting ExpressVPN control server on ${CONTROL_IP:-0.0.0.0}:${CONTROL_PORT:-8000}"
-    python3 /expressvpn/control-server.py &
+    local auth_config="${AUTH_CONFIG:-/expressvpn/config.toml}"
+    local as_api_user=(setpriv "--reuid=${CONTROL_USER}" "--regid=${CONTROL_USER}" --init-groups --no-new-privs)
+
+    # The API writes the pause flag here; the sticky bit stops it removing root's failure flag.
+    mkdir -p "$(dirname "${PAUSE_FLAG}")"
+    chgrp "${CONTROL_USER}" "$(dirname "${PAUSE_FLAG}")"
+    chmod 1775 "$(dirname "${PAUSE_FLAG}")"
+
+    if [[ -e "${auth_config}" ]] && ! "${as_api_user[@]}" test -r "${auth_config}"; then
+        log "Warning: ${auth_config} is not readable by ${CONTROL_USER} (uid $(id -u "${CONTROL_USER}")); every control API request will fail until it is. Make it readable, for example with chmod 0644, or chown it to that uid on the host."
+    fi
+
+    log "Starting ExpressVPN control server on ${CONTROL_IP:-0.0.0.0}:${CONTROL_PORT:-8000} as ${CONTROL_USER}"
+    "${as_api_user[@]}" env HOME="$(getent passwd "${CONTROL_USER}" | cut -d: -f6)" \
+        python3 /expressvpn/control-server.py &
     allow_inbound_port "${CONTROL_PORT:-8000}"
 }
 
@@ -412,9 +476,21 @@ wait_for_connection() {
     ensure_dns_whitelist_position
 }
 
+reconnect_region() {
+    local region=""
+    if [[ -r "${REGION_FILE}" ]]; then
+        IFS= read -r region < "${REGION_FILE}" || true
+    fi
+    if [[ "${region}" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+        printf '%s' "${region}"
+    else
+        printf '%s' "${SERVER:-smart}"
+    fi
+}
+
 supervise_connection_loop() {
     local interval="${CONNECTION_CHECK_INTERVAL:-30}"
-    local target="${SERVER:-smart}"
+    local target
     local failure_threshold="${RECONNECT_FAILURE_THRESHOLD:-3}"
     local failure_flag="/tmp/expressvpn/reconnect-failure.flag"
     local failure_count=0
@@ -435,7 +511,7 @@ supervise_connection_loop() {
     }
 
     local paused=false
-    log "Entering supervision loop (interval ${interval}s) to keep ${target} connected."
+    log "Entering supervision loop (interval ${interval}s) to keep the VPN connected."
     while true; do
         if [[ -f "${PAUSE_FLAG}" ]]; then
             if [[ "${paused}" == false ]]; then
@@ -453,6 +529,7 @@ supervise_connection_loop() {
         fi
 
         if ! check_connected || [[ ! -d /sys/class/net/tun0 ]]; then
+            target=$(reconnect_region)
             log "VPN down (missing tun0 or not connected). Attempting reconnect to ${target}..."
             if connect_region "${target}" >/dev/null 2>&1; then
                 wait_for_connection
@@ -501,9 +578,11 @@ main() {
         rm -f "${PAUSE_FLAG}"
         log "Cleared a pause left over from before the restart; connecting as usual."
     fi
+    rm -f "${REGION_FILE}"
     restore_resolver
     restart_service
     activate_account
+    unset CODE CODE_FILE
     start_metrics_exporter
     configure_preferences
     apply_dns_whitelist
