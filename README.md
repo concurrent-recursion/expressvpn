@@ -393,6 +393,14 @@ Install `tunctl` if it is not present (`dnf install tunctl` or the `usermode-too
 ./expressbuild.sh 14.2.0.13656 test-repo
 ```
 
+### Linting
+
+Shell scripts are checked with ShellCheck and the Dockerfile with Hadolint, both run through Docker so nothing needs installing locally. The same check runs in GitHub Actions on every push and pull request.
+
+```bash
+./lint.sh
+```
+
 ## Download
 
 ```bash

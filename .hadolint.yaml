@@ -1,0 +1,4 @@
+failure-threshold: info
+ignored:
+  # Debian package versions are rotated out of the archive, so pinned versions break rebuilds.
+  - DL3008

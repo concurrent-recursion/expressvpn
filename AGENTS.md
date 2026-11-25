@@ -15,7 +15,15 @@ A Docker image (`misioslav/expressvpn`) that runs the ExpressVPN 14.x Linux CLI 
 - Wraps `docker buildx build --platform linux/amd64` with `EXPRESSVPN_VERSION` as a build arg. The Dockerfile's default `EXPRESSVPN_VERSION` is what a plain `docker build .` uses; bump it there when upgrading ExpressVPN.
 - In `load` mode the script finishes by removing dangling images (`docker image prune -f`), such as the untagged image left behind when a tag is rebuilt, and by removing dangling buildx cache (`docker buildx prune -f`). Tagged images, containers, and volumes are left alone.
 
-Running needs `--cap-add=NET_ADMIN --cap-add=SYS_PTRACE --device=/dev/net/tun` and a real activation `CODE`, so end-to-end checks happen in a live container. For static checks, `bash -n files/<script>.sh` works; `shellcheck` isn't installed here.
+Running needs `--cap-add=NET_ADMIN --cap-add=SYS_PTRACE --device=/dev/net/tun` and a real activation `CODE`, so end-to-end checks happen in a live container.
+
+## Linting
+
+```bash
+./lint.sh
+```
+
+Runs pinned ShellCheck and Hadolint containers over every `*.sh`/`*.cgi` file and the `Dockerfile`; CI (`.github/workflows/lint.yml`) runs the same script, and both must pass clean. `files/dnsleaktest.sh` is vendored from macvk/dnsleaktest and deliberately excluded: its unquoted `${curl_interface}` relies on word splitting. Hadolint config is in `.hadolint.yaml` (DL3008 apt pinning is ignored). Silence a ShellCheck finding with an inline `# shellcheck disable=SCxxxx` only when the code is intentionally that way.
 
 ## Architecture
 
@@ -55,4 +63,4 @@ Both are hand-rolled HTTP/1.1 in Bash:
 
 - Scripts use `#!/bin/bash` with `set -euo pipefail`, a `log()` helper with a `[component]` prefix, and `expressvpnctl` calls guarded with `|| true` or explicit error logging.
 - New env vars need a default in the Dockerfile `ENV` block, a `${VAR:-default}` fallback in the script, and a row in the README configuration table.
-- `AGENTS.md` is gitignored as a local file.
+- `CLAUDE.md` is a gitignored local symlink to this file.

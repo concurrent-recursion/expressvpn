@@ -6,11 +6,7 @@ log() {
 }
 
 trim() {
-    if [[ $# -gt 0 ]]; then
-        printf '%s' "$1"
-    else
-        cat
-    fi | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+    sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
 }
 
 has_ctl() {
@@ -107,14 +103,13 @@ set_protocol() {
 wait_for_smart_location() {
     local attempts=15
     local delay=2
-    local attempt
     local initial
     local current
 
     initial=$(expressvpnctl get smart 2>/dev/null || true)
     [[ -z "$initial" ]] && return 0
 
-    for attempt in $(seq 1 "$attempts"); do
+    for _ in $(seq 1 "$attempts"); do
         sleep "$delay"
         current=$(expressvpnctl get smart 2>/dev/null || true)
         if [[ -n "$current" && "$current" != "$initial" ]]; then
@@ -130,9 +125,8 @@ wait_for_condition() {
     local attempts="$1"
     local delay="$2"
     local check_fn="$3"
-    local attempt
 
-    for attempt in $(seq 1 "$attempts"); do
+    for _ in $(seq 1 "$attempts"); do
         if "$check_fn"; then
             return 0
         fi
@@ -216,8 +210,7 @@ apply_dns_whitelist() {
     fi
 
     local chain="xvpn_dns_ip_exceptions"
-    local attempt
-    for attempt in $(seq 1 10); do
+    for _ in $(seq 1 10); do
         if iptables -S "$chain" >/dev/null 2>&1; then
             break
         fi

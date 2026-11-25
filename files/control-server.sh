@@ -105,8 +105,8 @@ load_auth_config() {
                 route_parts=('*')
             fi
             for route in "${route_parts[@]}"; do
-                route="${route#${route%%[![:space:]]*}}"
-                route="${route%${route##*[![:space:]]}}"
+                route="${route#"${route%%[![:space:]]*}"}"
+                route="${route%"${route##*[![:space:]]}"}"
                 [[ -z "$route" ]] && continue
                 if [[ -n "$formatted_routes" ]]; then
                     formatted_routes+=$'\n'
@@ -416,7 +416,7 @@ run_dns_leak_test() {
 
 run_cloudflare_speed_test() {
     local timeout_secs="${CLOUDFLARE_SPEED_TIMEOUT:-120}"
-    local output json_output
+    local output
 
     if ! command -v cloudflare-speed-cli >/dev/null 2>&1; then
         jq -n --arg error "cloudflare-speed-cli not installed" '{error: $error}'
@@ -676,7 +676,7 @@ handle_http_request() {
 }
 
 handle_connection() {
-    local request_line method path version header_line auth_header="" api_key_header="" content_length=0 body=""
+    local request_line method path header_line auth_header="" api_key_header="" content_length=0 body=""
 
     if ! IFS= read -r request_line; then
         return
@@ -684,7 +684,7 @@ handle_connection() {
     request_line=${request_line%$'\r'}
     log "Incoming request: $request_line"
 
-    IFS=' ' read -r method path version <<< "$request_line"
+    IFS=' ' read -r method path _ <<< "$request_line"
 
     while IFS= read -r header_line; do
         header_line=${header_line%$'\r'}

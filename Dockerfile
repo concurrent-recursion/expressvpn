@@ -16,6 +16,8 @@ RUN set -eux; \
 
 FROM debian:${DISTRIBUTION}
 
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
 ENV CODE="code" \
     SERVER="smart" \
     HEALTHCHECK="" \
@@ -74,6 +76,6 @@ RUN set -eux; \
     rm -rf /var/lib/apt/lists/*; \
     rm -rf /var/log/*.log
 
-HEALTHCHECK --start-period=30s --timeout=10s --interval=2m --retries=3 CMD bash /expressvpn/healthcheck.sh
+HEALTHCHECK --start-period=30s --timeout=10s --interval=2m --retries=3 CMD ["bash", "/expressvpn/healthcheck.sh"]
 
 ENTRYPOINT ["/bin/bash", "/expressvpn/start.sh"]
