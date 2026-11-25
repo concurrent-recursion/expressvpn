@@ -365,8 +365,8 @@ start_control_server() {
 allow_inbound_port() {
     local port="$1"
     if command -v iptables >/dev/null 2>&1; then
-        iptables -C INPUT -p tcp --dport "${port}" -j ACCEPT >/dev/null 2>&1 || \
-            iptables -I INPUT -p tcp --dport "${port}" -j ACCEPT
+        iptables -C INPUT ! -i tun+ -p tcp --dport "${port}" -j ACCEPT >/dev/null 2>&1 || \
+            iptables -I INPUT ! -i tun+ -p tcp --dport "${port}" -j ACCEPT
     fi
 }
 

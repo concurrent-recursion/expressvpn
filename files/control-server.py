@@ -119,8 +119,9 @@ def env_int(name, default):
 
 class Role:
     def __init__(self, name, auth, username, password, api_key, routes):
+        auth = auth.strip().lower()
         self.name = name
-        self.auth = "api_key" if auth == "apikey" else auth
+        self.auth = "api_key" if auth == "apikey" else auth or "basic"
         self.username = username
         self.password = password
         self.api_key = api_key
@@ -128,6 +129,15 @@ class Role:
 
     def allows(self, route):
         return not self.routes or "*" in self.routes or route in self.routes
+
+    def problem(self):
+        if self.auth not in ("basic", "api_key", "none"):
+            return f"unknown auth type '{self.auth}' (use basic, api_key or none)"
+        if self.auth == "basic" and not (self.username and self.password):
+            return "basic auth needs a username and password"
+        if self.auth == "api_key" and not self.api_key:
+            return "api_key auth needs a key"
+        return None
 
 
 class AuthConfigError(Exception):
@@ -155,22 +165,24 @@ def roles_from_toml(path):
         return ""
 
     roles = []
-    for entry in entries:
+    for index, entry in enumerate(entries, start=1):
         if not isinstance(entry, dict):
             raise AuthConfigError("each role must be a table")
         routes = entry.get("routes") or []
         if not isinstance(routes, list) or not all(isinstance(route, str) for route in routes):
             raise AuthConfigError("role 'routes' must be a list of strings")
-        roles.append(
-            Role(
-                text(entry, "name"),
-                text(entry, "auth"),
-                text(entry, "username"),
-                text(entry, "password"),
-                text(entry, "api_key", "apikey"),
-                routes,
-            )
+        role = Role(
+            text(entry, "name"),
+            text(entry, "auth"),
+            text(entry, "username"),
+            text(entry, "password"),
+            text(entry, "api_key", "apikey"),
+            routes,
         )
+        problem = role.problem()
+        if problem:
+            raise AuthConfigError(f"role '{role.name or index}': {problem}")
+        roles.append(role)
     return roles
 
 
@@ -225,6 +237,19 @@ class AuthConfig:
                 raise self._error
             return self._roles
 
+    def startup_problem(self):
+        """Reason the server must not start, or None. A broken roles file is not one: it can be fixed live."""
+        if os.path.exists(self.path):
+            return None
+        if not self.env_roles:
+            return (
+                f"no authentication configured. Mount a roles file at {self.path}, or set CONTROL_AUTH_TYPE "
+                "to basic (with CONTROL_AUTH_USER and CONTROL_AUTH_PASSWORD) or api_key (with CONTROL_API_KEY). "
+                "To allow requests without credentials, set CONTROL_AUTH_TYPE=none."
+            )
+        problem = self.env_roles[0].problem()
+        return f"CONTROL_AUTH_TYPE={self.env_roles[0].auth}: {problem}" if problem else None
+
 
 def secure_equals(supplied, expected):
     return bool(supplied) and bool(expected) and hmac.compare_digest(supplied.encode(), expected.encode())
@@ -247,7 +272,7 @@ def check_auth(auth_config, route, authorization, api_key):
         return 500, "Authentication configuration invalid", {}
 
     if not roles:
-        return None
+        return 500, "Authentication not configured", {}
 
     basic = re.match(r"[Bb]asic\s+(.+)$", authorization)
     bearer = re.match(r"[Bb]earer\s+(.+)$", authorization)
@@ -259,7 +284,7 @@ def check_auth(auth_config, route, authorization, api_key):
             continue
         route_allowed = True
 
-        if role.auth in ("", "basic"):
+        if role.auth == "basic":
             challenge = True
             if basic:
                 username, password = decode_basic(basic.group(1))
@@ -602,6 +627,18 @@ def main():
     host = os.environ.get("CONTROL_IP", "0.0.0.0")
     port = env_int("CONTROL_PORT", 8000)
     auth_config = AuthConfig(os.environ.get("AUTH_CONFIG", "/expressvpn/config.toml"), os.environ)
+
+    problem = auth_config.startup_problem()
+    if problem:
+        log(f"Not starting: {problem}")
+        return 1
+    try:
+        roles = auth_config.roles()
+    except AuthConfigError:
+        roles = []
+    for role in roles:
+        if role.auth == "none":
+            log(f"WARNING: role '{role.name}' accepts requests without credentials for: {', '.join(role.routes) or '*'}")
 
     try:
         server = ControlServer((host, port), auth_config)

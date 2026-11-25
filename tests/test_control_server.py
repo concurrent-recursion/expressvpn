@@ -106,7 +106,10 @@ class ControlServerTestCase(unittest.TestCase):
 
     @contextlib.contextmanager
     def serve(self, config_path=None, environ=None):
-        auth = control_server.AuthConfig(str(config_path or self.tmp / "missing.toml"), environ or {})
+        auth = control_server.AuthConfig(
+            str(config_path or self.tmp / "missing.toml"),
+            {"CONTROL_AUTH_TYPE": "none"} if environ is None else environ,
+        )
         server = control_server.ControlServer(("127.0.0.1", 0), auth)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -200,9 +203,16 @@ class AuthTests(ControlServerTestCase):
         path.write_text(textwrap.dedent(content))
         return path
 
-    def test_open_when_no_roles_configured(self):
-        with self.serve() as port:
-            self.assertEqual(self.request(port, "GET", "/v1/status")[0], 200)
+    def test_denies_when_no_auth_configured(self):
+        with self.serve(environ={}) as port:
+            self.assertEqual(
+                self.request(port, "GET", "/v1/status")[:2], (500, {"error": "Authentication not configured"})
+            )
+
+    def test_auth_type_is_case_insensitive(self):
+        env = {"CONTROL_AUTH_TYPE": "Basic", "CONTROL_AUTH_USER": "admin", "CONTROL_AUTH_PASSWORD": "pw"}
+        with self.serve(environ=env) as port:
+            self.assertEqual(self.request(port, "GET", "/v1/status", headers=basic("admin", "pw"))[0], 200)
 
     def test_basic_auth_from_env(self):
         env = {"CONTROL_AUTH_TYPE": "basic", "CONTROL_AUTH_USER": "admin", "CONTROL_AUTH_PASSWORD": "p:w"}
@@ -288,6 +298,15 @@ class AuthTests(ControlServerTestCase):
         with self.serve(config) as port:
             self.assertEqual(self.request(port, "GET", "/v1/health")[0], 500)
 
+    def test_config_with_unusable_role_fails_closed(self):
+        for content in (
+            '[[roles]]\nauth = "token"\napikey = "x"\n',
+            '[[roles]]\nauth = "basic"\nusername = "admin"\n',
+            '[[roles]]\nauth = "apikey"\n',
+        ):
+            with self.subTest(content=content), self.serve(self.write_config(content)) as port:
+                self.assertEqual(self.request(port, "GET", "/v1/health")[0], 500)
+
     def test_config_reloads_when_changed(self):
         config = self.write_config('[[roles]]\nauth = "apikey"\napikey = "one"\n')
         with self.serve(config) as port:
@@ -295,6 +314,29 @@ class AuthTests(ControlServerTestCase):
             config.write_text('[[roles]]\nauth = "apikey"\napikey = "two-longer"\n')
             self.assertEqual(self.request(port, "GET", "/v1/health", headers={"X-API-Key": "one"})[0], 401)
             self.assertEqual(self.request(port, "GET", "/v1/health", headers={"X-API-Key": "two-longer"})[0], 200)
+
+
+class StartupTests(ControlServerTestCase):
+    def startup_problem(self, environ, config=None):
+        return control_server.AuthConfig(str(config or self.tmp / "missing.toml"), environ).startup_problem()
+
+    def test_refuses_to_start_without_auth(self):
+        missing = str(self.tmp / "missing.toml")
+        with unittest.mock.patch.dict(os.environ, {"AUTH_CONFIG": missing, "CONTROL_PORT": "0"}, clear=True):
+            self.assertEqual(control_server.main(), 1)
+        self.assertIn("CONTROL_AUTH_TYPE=none", self.startup_problem({}))
+
+    def test_refuses_unusable_env_role(self):
+        self.assertIn("username and password", self.startup_problem({"CONTROL_AUTH_TYPE": "basic"}))
+        self.assertIn("needs a key", self.startup_problem({"CONTROL_AUTH_TYPE": "api_key"}))
+        self.assertIn("unknown auth type", self.startup_problem({"CONTROL_AUTH_TYPE": "token"}))
+
+    def test_starts_with_usable_auth(self):
+        self.assertIsNone(self.startup_problem({"CONTROL_AUTH_TYPE": "none"}))
+        self.assertIsNone(self.startup_problem({"CONTROL_AUTH_TYPE": "apikey", "CONTROL_API_KEY": "k"}))
+        config = self.tmp / "config.toml"
+        config.write_text("broken")
+        self.assertIsNone(self.startup_problem({}, config))
 
 
 class EndpointTests(ControlServerTestCase):

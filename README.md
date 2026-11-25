@@ -1,6 +1,6 @@
 # ExpressVPN
 
-> WARNING: If you are upgrading from an earlier version of this container, read this README carefully, especially the section "Network Lock and LAN Access".
+> WARNING: If you are upgrading from an earlier version of this container, read this README carefully, especially the sections "Network Lock and LAN Access" and "Control Server API" (the control server now requires authentication).
 
 Container based on [polkaned/expressvpn](https://github.com/polkaned/dockerfiles/tree/master/expressvpn) with additional features and automation.
 
@@ -55,6 +55,9 @@ docker run \
   --env=LAN_CIDR=192.168.55.0/24 \
   --env=METRICS_PROMETHEUS=on \
   --env=CONTROL_SERVER=on \
+  --env=CONTROL_AUTH_TYPE=basic \
+  --env=CONTROL_AUTH_USER=admin \
+  --env=CONTROL_AUTH_PASSWORD=changeme \
   --env=SOCKS=off \
   misioslav/expressvpn \
   /bin/bash
@@ -97,6 +100,9 @@ services:
       - LAN_CIDR=192.168.55.0/24
       - METRICS_PROMETHEUS=on
       - CONTROL_SERVER=on
+      - CONTROL_AUTH_TYPE=basic
+      - CONTROL_AUTH_USER=admin
+      - CONTROL_AUTH_PASSWORD=changeme
       - SOCKS=off
       # Optional healthcheck/IP validation
       # - DDNS=yourDdnsDomain
@@ -177,6 +183,7 @@ Supported values for `PROTOCOL`:
 - If your kernel does not support Network Lock (minimum 4.9), it will be disabled at runtime.
 - `ALLOW_LAN=true` lets LAN traffic through while Network Lock is on.
 - Set `LAN_CIDR` (comma-separated) to add return routes for your LAN subnets.
+- The metrics and control server ports are opened in the firewall for every interface except the VPN tunnel, so they can't be reached through the VPN.
 
 ## SOCKS5 Proxy
 
@@ -194,6 +201,9 @@ Enable the control API with:
 - `CONTROL_SERVER=on`
 - `CONTROL_IP=0.0.0.0`
 - `CONTROL_PORT=8000`
+- Authentication, either a roles file or the `CONTROL_AUTH_*` variables (see [Authentication](#authentication))
+
+> **Upgrading:** the control server used to accept requests without credentials when no authentication was configured. It now refuses to start in that case and logs why. Configure authentication, or set `CONTROL_AUTH_TYPE=none` to keep the old open behavior. Anything that can reach the port, including every container sharing this one's network, can then disconnect the VPN or change its settings.
 
 ### Endpoints
 
@@ -239,14 +249,17 @@ auth = "apikey"
 apikey = "your-secret-api-key"
 ```
 
+Each role's `auth` is `basic` (needs `username` and `password`), `apikey` (needs `apikey`), or `none`. If the file can't be parsed or a role is missing what its `auth` type needs, every request gets a `500` and the reason is logged. Fix the file and the server picks it up without a restart.
+
 If the config file is missing, a single role can be defined via environment variables:
 
 - `CONTROL_AUTH_TYPE` (`basic`, `api_key`, or `none`)
 - `CONTROL_AUTH_NAME`
-- `CONTROL_AUTH_USER`
-- `CONTROL_AUTH_PASSWORD`
-- `CONTROL_API_KEY`
+- `CONTROL_AUTH_USER` and `CONTROL_AUTH_PASSWORD` (required for `basic`)
+- `CONTROL_API_KEY` (required for `api_key`)
 - `CONTROL_AUTH_ROUTES` (comma-separated `METHOD /path`, default `*`)
+
+With no config file and no `CONTROL_AUTH_TYPE`, or with a type that's missing its credentials, the control server doesn't start.
 
 Example request:
 
