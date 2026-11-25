@@ -36,7 +36,10 @@ main() {
   local version="$1" repository="$2" tag="${3:-latest}" action="${4:-load}"
   build_image "$version" "$repository" "$tag" "$action"
 
-  [[ "$action" == "load" ]] && docker system prune -a -f --volumes
+  if [[ "$action" == "load" ]]; then
+    docker image prune -f
+    docker buildx prune -f
+  fi
 }
 
 main "$@"

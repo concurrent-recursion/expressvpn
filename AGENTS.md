@@ -1,0 +1,58 @@
+# AGENTS.md
+
+This file provides guidance to coding agents (Claude Code via the `CLAUDE.md` symlink, Codex, and others) when working with code in this repository.
+
+## What this is
+
+A Docker image (`misioslav/expressvpn`) that runs the ExpressVPN 14.x Linux CLI (`expressvpnctl`) headless, so other containers can share its network namespace (`--net=container:expressvpn` / `network_mode: service:expressvpn`). Everything at runtime is Bash; there's no application code, test suite, or linter config in the repo. `README.md` is the user-facing spec for every env var, endpoint, and metric, so keep it in sync when behavior changes.
+
+## Building
+
+```bash
+./expressbuild.sh <expressvpn-version> <repository> [tag=latest] [load|push]
+```
+
+- Wraps `docker buildx build --platform linux/amd64` with `EXPRESSVPN_VERSION` as a build arg. The Dockerfile's default `EXPRESSVPN_VERSION` is what a plain `docker build .` uses; bump it there when upgrading ExpressVPN.
+- In `load` mode the script finishes by removing dangling images (`docker image prune -f`), such as the untagged image left behind when a tag is rebuilt, and by removing dangling buildx cache (`docker buildx prune -f`). Tagged images, containers, and volumes are left alone.
+
+Running needs `--cap-add=NET_ADMIN --cap-add=SYS_PTRACE --device=/dev/net/tun` and a real activation `CODE`, so end-to-end checks happen in a live container. For static checks, `bash -n files/<script>.sh` works; `shellcheck` isn't installed here.
+
+## Architecture
+
+The Dockerfile is two-stage: the first stage compiles `microsocks` from source, and the final `debian:trixie-slim` stage installs the ExpressVPN `.run` universal installer (`--no-gui --sysvinit`), `cloudflare-speed-cli`, and runtime tools (busybox, socat, jq, iptables, python3 + tomli). All of `files/` is copied to `/expressvpn/` in the image, so scripts reference each other by absolute `/expressvpn/...` paths.
+
+### Startup (`files/start.sh`, the ENTRYPOINT)
+
+`main` runs in a fixed order, and the order matters:
+
+1. `restore_resolver` unmounts Docker's bind-mounted `/etc/resolv.conf` so ExpressVPN can rewrite it.
+2. `restart_service` starts the daemon through its sysvinit script (`expressvpn-service` or `expressvpn`).
+3. `activate_account` waits for the daemon (`wait_for_condition`, bounded `timeout 5s` probes), writes `CODE` to a temp file for `expressvpnctl login`, and enables background mode.
+4. `start_metrics_exporter` runs before connecting so metrics are available during connection.
+5. `configure_preferences` sets protocol, network lock (via `uname.sh`, which disables it on kernels older than 4.9), allowlan, connects, then adds `LAN_CIDR` routes via the pre-VPN default gateway.
+6. `apply_dns_whitelist`, `start_socks_proxy`, `start_control_server`.
+7. `start_supervisor` forks `supervise_connection_loop`, which reconnects when `connectionstate != Connected` or `tun0` is missing.
+
+If a `command` is passed (e.g. `/bin/bash`), it runs *after* the supervisor starts, and the supervisor keeps running alongside it.
+
+### Cross-script contracts
+
+- **Failure flag:** the supervisor touches `/tmp/expressvpn/reconnect-failure.flag` after `RECONNECT_FAILURE_THRESHOLD` consecutive failed reconnects; `healthcheck.sh` treats its presence as unhealthy. The healthcheck also compares the VPN's public IP to `DDNS`/`IP` and forces a reconnect if they match (meaning traffic is leaking out the host IP).
+- **DNS whitelist chain:** `xvpn_dns_ip_exceptions` is ExpressVPN's own iptables chain. Network lock can rebuild the firewall on connect, so `ensure_dns_whitelist_position` re-inserts the jump at `OUTPUT 1` after every `wait_for_connection`.
+- **Region resolution:** `region_candidates` (duplicated in `start.sh` and `control-server.sh`) normalizes a region name and also tries a `-1` suffix. Change both copies together.
+- **Inbound ports:** with network lock on, metrics and control ports are opened with `allow_inbound_port` (an `iptables -I INPUT` rule).
+
+### HTTP servers (no web framework)
+
+Both are hand-rolled HTTP/1.1 in Bash:
+
+- **Control API (`control-server.sh`)** runs a `socat TCP-LISTEN,fork` loop that re-execs itself with `--handle` once per connection. `handle_connection` parses the request line, headers, and body; `handle_http_request` routes on a `"METHOD /path"` case statement. Adding an endpoint means a new case there plus a handler function that prints JSON (built with `jq -n`). Auth roles come from the TOML at `AUTH_CONFIG`, parsed by an embedded Python `tomllib`/`tomli` snippet and reloaded when the file's mtime changes. If the file is absent, a single role can come from `CONTROL_AUTH_*` env vars. Roles authorize by an exact `"METHOD /path"` string or `*`.
+- **Metrics (`metrics.cgi`)** is a CGI script served by `busybox httpd` from `/expressvpn/www`. If httpd can't bind, `start.sh` falls back to socat + `metrics-server.sh`, which runs the same CGI and strips its two header lines. Counters persist across scrapes in `/tmp/expressvpn-metrics.state`, guarded by a `mkdir`-based lock. The Grafana dashboard in `example/` depends on the metric names.
+
+`dnsleaktest.sh` is vendored from macvk/dnsleaktest and backs `GET /v1/dnsleak`.
+
+## Conventions
+
+- Scripts use `#!/bin/bash` with `set -euo pipefail`, a `log()` helper with a `[component]` prefix, and `expressvpnctl` calls guarded with `|| true` or explicit error logging.
+- New env vars need a default in the Dockerfile `ENV` block, a `${VAR:-default}` fallback in the script, and a row in the README configuration table.
+- `AGENTS.md` is gitignored as a local file.
