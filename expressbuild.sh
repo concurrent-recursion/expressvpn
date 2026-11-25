@@ -22,6 +22,7 @@ build_image() {
     --build-arg EXPRESSVPN_VERSION="$version"
     --build-arg DISTRIBUTION="trixie-slim"
     --platform "linux/amd64"
+    --pull
     -t "$image_name"
   )
 

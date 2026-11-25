@@ -42,8 +42,11 @@ ENV CODE="code" \
     SOCKS_PORT="1080" \
     SOCKS_WHITELIST=""
 
-ARG EXPRESSVPN_VERSION="14.2.0.13656"
+ARG EXPRESSVPN_VERSION="14.3.1.15429"
 ARG EXPRESSVPN_RUN_URL="https://www.expressvpn.works/clients/linux/expressvpn-linux-universal-${EXPRESSVPN_VERSION}_release.run"
+# Published at https://www.expressvpn.com/support/vpn-setup/pgp-for-linux/
+ARG EXPRESSVPN_KEY_FINGERPRINT="1D0B09AD6C93FEE93FDDBD9DAFF2A1415F6A3A38"
+COPY keys/expressvpn-release.asc /tmp/expressvpn-release.asc
 COPY files/ /expressvpn/
 COPY --from=microsocks-builder /usr/local/bin/microsocks /usr/local/bin/microsocks
 
@@ -68,6 +71,11 @@ RUN set -eux; \
         python3-tomli \
         xz-utils; \
     curl -fsSL "${EXPRESSVPN_RUN_URL}" -o /tmp/expressvpn.run; \
+    curl -fsSL "${EXPRESSVPN_RUN_URL}.asc" -o /tmp/expressvpn.run.asc; \
+    signer="$(sqv --keyring /tmp/expressvpn-release.asc --signature-file /tmp/expressvpn.run.asc /tmp/expressvpn.run)" \
+        && [ "${signer}" = "${EXPRESSVPN_KEY_FINGERPRINT}" ] \
+        || { echo "ExpressVPN installer signature verification failed" >&2; exit 1; }; \
+    rm -f /tmp/expressvpn.run.asc /tmp/expressvpn-release.asc; \
     sh /tmp/expressvpn.run --accept --quiet --noprogress -- --no-gui --sysvinit --force-dependencies; \
     rm -f /tmp/expressvpn.run; \
     curl -fsSL "https://raw.githubusercontent.com/kavehtehrani/cloudflare-speed-cli/main/install.sh" | sh; \

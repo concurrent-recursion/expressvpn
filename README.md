@@ -390,7 +390,7 @@ Install `tunctl` if it is not present (`dnf install tunctl` or the `usermode-too
 ## Building
 
 ```bash
-./expressbuild.sh 14.2.0.13656 test-repo
+./expressbuild.sh 14.3.1.15429 test-repo
 ```
 
 ### Linting

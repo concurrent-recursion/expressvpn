@@ -12,7 +12,7 @@ A Docker image (`misioslav/expressvpn`) that runs the ExpressVPN 14.x Linux CLI 
 ./expressbuild.sh <expressvpn-version> <repository> [tag=latest] [load|push]
 ```
 
-- Wraps `docker buildx build --platform linux/amd64` with `EXPRESSVPN_VERSION` as a build arg. The Dockerfile's default `EXPRESSVPN_VERSION` is what a plain `docker build .` uses; bump it there when upgrading ExpressVPN.
+- Wraps `docker buildx build --platform linux/amd64` with `EXPRESSVPN_VERSION` as a build arg. The Dockerfile's default `EXPRESSVPN_VERSION` is what a plain `docker build .` uses; bump it there when upgrading ExpressVPN. The build downloads the `.run` installer plus its `.asc` signature and verifies it with `sqv` (already in the Debian base) against `keys/expressvpn-release.asc`, requiring the signer to match the pinned `EXPRESSVPN_KEY_FINGERPRINT`; a mismatch fails the build. If ExpressVPN rotates its release key, replace the key file and fingerprint together after checking the fingerprint on their PGP page.
 - In `load` mode the script finishes by removing dangling images (`docker image prune -f`), such as the untagged image left behind when a tag is rebuilt, and by removing dangling buildx cache (`docker buildx prune -f`). Tagged images, containers, and volumes are left alone.
 
 Running needs `--cap-add=NET_ADMIN --cap-add=SYS_PTRACE --device=/dev/net/tun` and a real activation `CODE`, so end-to-end checks happen in a live container.
