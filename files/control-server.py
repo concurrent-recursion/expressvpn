@@ -3,6 +3,7 @@
 
 import base64
 import binascii
+import contextlib
 import hmac
 import http.client
 import json
@@ -35,6 +36,7 @@ PROTOCOLS = ("auto", "lightwayudp", "lightwaytcp", "openvpnudp", "openvpntcp", "
 RESOLV_CONF = "/etc/resolv.conf"
 DNSLEAK_SCRIPT = "/expressvpn/dnsleaktest.sh"
 SPEEDTEST_BIN = "cloudflare-speed-cli"
+PAUSE_FLAG = "/tmp/expressvpn/paused"
 
 
 def log(message):
@@ -305,12 +307,36 @@ def check_auth(auth_config, route, authorization, api_key):
     return 401, "Authentication required", headers
 
 
+def is_paused():
+    return os.path.exists(PAUSE_FLAG)
+
+
+def set_paused(paused):
+    """The pause flag tells start.sh's supervisor and the healthcheck that a disconnect was deliberate."""
+    if paused:
+        os.makedirs(os.path.dirname(PAUSE_FLAG), exist_ok=True)
+        with open(PAUSE_FLAG, "a"):
+            pass
+    else:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(PAUSE_FLAG)
+
+
+def pause_and_disconnect():
+    set_paused(True)
+    success, message = ctl(["disconnect"], CTL_SET_TIMEOUT)
+    if not success:
+        set_paused(False)
+    return success, message
+
+
 def get_status(_body):
     result = run(["expressvpnctl", "status"], CTL_STATUS_TIMEOUT)
     if result is None or result.returncode != 0:
-        return 200, {"connected": False, "server": "", "ip": "", "status": "ExpressVPN not running"}
+        return 200, {"connected": False, "paused": is_paused(), "server": "", "ip": "", "status": "ExpressVPN not running"}
     return 200, {
         "connected": ctl_get("connectionstate") == "Connected",
+        "paused": is_paused(),
         "server": ctl_get("region"),
         "ip": ctl_get("vpnip"),
         "status": result.stdout.rstrip("\n"),
@@ -379,17 +405,21 @@ def get_servers(_body):
     return 200, [line for line in result.stdout.split("\n") if line]
 
 
-def public_ip_info():
-    info = {}
+def ipinfo():
+    headers = {"Accept": "application/json"}
     bearer = os.environ.get("BEARER", "")
     if bearer:
-        info = parse_json_object(
-            fetch("https://ipinfo.io", {"Authorization": f"Bearer {bearer}", "Accept": "application/json"})
-        ) or {}
+        headers["Authorization"] = f"Bearer {bearer}"
+    info = parse_json_object(fetch("https://ipinfo.io/json", headers)) or {}
+    if not json_field(info, "ip"):
+        info = {"ip": fetch("https://ipinfo.io/ip").strip()}
+    return info
 
-    ip = json_field(info, "ip") or fetch("https://ipinfo.io/ip").strip()
-    return {
-        "ip": ip,
+
+def get_public_ip(_body):
+    info = ipinfo()
+    return 200, {
+        "ip": json_field(info, "ip"),
         "country": json_field(info, "country"),
         "city": json_field(info, "city"),
         "organization": json_field(info, "org"),
@@ -397,12 +427,19 @@ def public_ip_info():
     }
 
 
-def get_public_ip(_body):
-    return 200, public_ip_info()
-
-
 def get_public_ip_short(_body):
-    return 200, {"public_ip": public_ip_info()["ip"]}
+    """Field names follow Gluetun's `/v1/publicip/ip` so Gluetun clients can read it."""
+    info = ipinfo()
+    return 200, {
+        "public_ip": json_field(info, "ip"),
+        "region": json_field(info, "region"),
+        "country": json_field(info, "country"),
+        "city": json_field(info, "city"),
+        "location": json_field(info, "loc"),
+        "organization": json_field(info, "org"),
+        "postal_code": json_field(info, "postal"),
+        "timezone": json_field(info, "timezone"),
+    }
 
 
 def dns_info():
@@ -482,25 +519,50 @@ def get_health(_body):
     return 200, {"status": "ok", "timestamp": timestamp()}
 
 
-def connect(body):
-    server = json_field(parse_json_object(body) or {}, "server") if body else ""
-    success, message, resolved = False, "", ""
+def connect_region(server):
+    success, message = False, ""
     for candidate in region_candidates(server or "smart"):
         success, message = ctl(["connect", candidate], CTL_CONNECT_TIMEOUT)
         if success:
-            resolved = candidate
-            break
+            return True, message, candidate
+    return False, message, ""
+
+
+def connect(body):
+    server = json_field(parse_json_object(body) or {}, "server") if body else ""
+    set_paused(False)
+    success, message, resolved = connect_region(server)
     return 200, {"success": success, "message": message, "server": resolved}
 
 
 def disconnect(_body):
-    success, message = ctl(["disconnect"], CTL_SET_TIMEOUT)
-    return 200, {"success": success, "message": message}
+    success, message = pause_and_disconnect()
+    return 200, {"success": success, "message": message, "paused": success}
+
+
+def connect_in_background(region):
+    success, message, resolved = connect_region(region)
+    log(f"Connect to {resolved or region} {'succeeded' if success else 'failed'}: {message}")
+
+
+def set_vpn_status(body):
+    """Gluetun-compatible `PUT /v1/vpn/status`, so Gluetun clients can start and stop the VPN."""
+    status = json_field(parse_json_object(body) or {}, "status").lower() if body else ""
+    if status == "stopped":
+        success, message = pause_and_disconnect()
+        return (200, {"outcome": "stopped"}) if success else (500, {"error": message or "Disconnect failed"})
+    if status == "running":
+        region = ctl_get("region") or os.environ.get("SERVER", "smart")
+        set_paused(False)
+        threading.Thread(target=connect_in_background, args=(region,), daemon=True).start()
+        return 200, {"outcome": "connecting"}
+    return 400, {"error": 'status must be "running" or "stopped"'}
 
 
 ROUTES = {
     "GET /v1/status": get_status,
     "GET /v1/vpn/status": get_vpn_status,
+    "PUT /v1/vpn/status": set_vpn_status,
     "GET /v1/vpn/settings": get_vpn_settings,
     "POST /v1/vpn/settings": update_vpn_settings,
     "GET /v1/ip": get_public_ip,

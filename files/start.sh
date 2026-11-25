@@ -5,6 +5,9 @@ log() {
     echo "[start] $*"
 }
 
+CONNECT_TIMEOUT=120
+PAUSE_FLAG="/tmp/expressvpn/paused"
+
 trim() {
     sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
 }
@@ -106,12 +109,12 @@ wait_for_smart_location() {
     local initial
     local current
 
-    initial=$(expressvpnctl get smart 2>/dev/null || true)
+    initial=$(timeout 5s expressvpnctl get smart 2>/dev/null || true)
     [[ -z "$initial" ]] && return 0
 
     for _ in $(seq 1 "$attempts"); do
         sleep "$delay"
-        current=$(expressvpnctl get smart 2>/dev/null || true)
+        current=$(timeout 5s expressvpnctl get smart 2>/dev/null || true)
         if [[ -n "$current" && "$current" != "$initial" ]]; then
             log "Smart location updated from ${initial} to ${current}"
             return 0
@@ -141,7 +144,7 @@ check_daemon() {
 }
 
 check_connected() {
-    [[ "$(expressvpnctl get connectionstate 2>/dev/null || true)" == "Connected" ]]
+    [[ "$(timeout 5s expressvpnctl get connectionstate 2>/dev/null || true)" == "Connected" ]]
 }
 
 region_candidates() {
@@ -159,14 +162,20 @@ region_candidates() {
 
 connect_region() {
     local region="$1"
-    local candidate output last_output=""
+    local candidate output status last_output=""
 
     while IFS= read -r candidate; do
-        if output=$(expressvpnctl connect "$candidate" 2>&1); then
+        status=0
+        output=$(timeout "${CONNECT_TIMEOUT}s" expressvpnctl connect "$candidate" 2>&1) || status=$?
+        if (( status == 0 )); then
             if [[ "$candidate" != "$region" ]]; then
                 log "Resolved SERVER ${region} to ${candidate}"
             fi
             return 0
+        fi
+        if (( status == 124 )); then
+            last_output="expressvpnctl connect ${candidate} did not finish within ${CONNECT_TIMEOUT}s"
+            break
         fi
         last_output="$output"
     done < <(region_candidates "$region")
@@ -294,7 +303,7 @@ start_socks_proxy() {
 start_metrics_fallback() {
     local port="$1"
     local path="$2"
-    local listen_addr="TCP-LISTEN:${port},reuseaddr,fork"
+    local listen_addr="TCP-LISTEN:${port},reuseaddr,fork,max-children=16"
     local exec_cmd
     printf -v exec_cmd 'env METRICS_EXPECTED_PATH=%q /expressvpn/metrics-server.sh' "$path"
     log "Starting metrics fallback server on port ${port} via socat"
@@ -425,8 +434,24 @@ supervise_connection_loop() {
         fi
     }
 
+    local paused=false
     log "Entering supervision loop (interval ${interval}s) to keep ${target} connected."
     while true; do
+        if [[ -f "${PAUSE_FLAG}" ]]; then
+            if [[ "${paused}" == false ]]; then
+                log "VPN paused through the control API; not reconnecting until it is resumed."
+                paused=true
+            fi
+            failure_count=0
+            clear_failure_flag
+            sleep "${interval}"
+            continue
+        fi
+        if [[ "${paused}" == true ]]; then
+            log "VPN resumed; supervising the connection again."
+            paused=false
+        fi
+
         if ! check_connected || [[ ! -d /sys/class/net/tun0 ]]; then
             log "VPN down (missing tun0 or not connected). Attempting reconnect to ${target}..."
             if connect_region "${target}" >/dev/null 2>&1; then
@@ -471,6 +496,10 @@ main() {
     if ! has_ctl; then
         log "expressvpnctl not found; installation failed."
         exit 1
+    fi
+    if [[ -f "${PAUSE_FLAG}" ]]; then
+        rm -f "${PAUSE_FLAG}"
+        log "Cleared a pause left over from before the restart; connecting as usual."
     fi
     restore_resolver
     restart_service

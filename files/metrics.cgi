@@ -22,6 +22,14 @@ last_rx_bytes=0
 last_tx_bytes=0
 last_net_ts=0
 
+state_lock_max_age=60
+
+# A scrape killed before its EXIT trap runs leaves the lock behind; without this, counters would stop updating.
+if lock_mtime=$(stat -c %Y "${state_lock}" 2> /dev/null) \
+  && (($(date +%s) - lock_mtime > state_lock_max_age)); then
+  rmdir "${state_lock}" 2> /dev/null || true
+fi
+
 state_update=false
 if mkdir "${state_lock}" 2> /dev/null; then
   state_update=true
@@ -127,6 +135,11 @@ fi
 # 4) Emit metrics
 # Connection metrics
 echo "expressvpn_connection_status ${connected}"
+if [[ -f /tmp/expressvpn/paused ]]; then
+  echo "expressvpn_paused 1"
+else
+  echo "expressvpn_paused 0"
+fi
 # Connection state metric (label enum)
 printf 'expressvpn_connection_state{state="%s"} 1\n' "${connection_state//\"/\\\"}"
 printf 'expressvpn_connection_uptime_seconds %s\n' "${connection_uptime}"

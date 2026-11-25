@@ -9,6 +9,7 @@ import stat
 import tempfile
 import textwrap
 import threading
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -55,6 +56,9 @@ STUB_EXPRESSVPNCTL = textwrap.dedent(
     elif args[:1] == ["set"]:
         state[args[1]] = args[2]
     elif args == ["disconnect"]:
+        if state.get("disconnect_fails"):
+            print("Not connected")
+            sys.exit(1)
         print("Disconnected")
     with open(state_path, "w") as handle:
         json.dump(state, handle)
@@ -67,6 +71,18 @@ STUB_SPEEDTEST = textwrap.dedent(
     printf '{"download_mbps": 100}\\nSaved: /root/results.json\\n'
     """
 )
+
+
+IPINFO = {
+    "ip": "1.2.3.4",
+    "city": "Amsterdam",
+    "region": "North Holland",
+    "country": "NL",
+    "loc": "52.3740,4.8897",
+    "org": "AS1 Example",
+    "postal": "1012",
+    "timezone": "Europe/Amsterdam",
+}
 
 
 def write_executable(path, content):
@@ -99,7 +115,11 @@ class ControlServerTestCase(unittest.TestCase):
         )
         patcher.start()
         self.addCleanup(patcher.stop)
-        for name, value in {"RESOLV_CONF": str(self.resolv), "log": lambda message: None}.items():
+        for name, value in {
+            "RESOLV_CONF": str(self.resolv),
+            "PAUSE_FLAG": str(self.tmp / "expressvpn" / "paused"),
+            "log": lambda message: None,
+        }.items():
             patch = unittest.mock.patch.object(control_server, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -185,6 +205,7 @@ class RequestParsingTests(ControlServerTestCase):
         with self.serve() as port:
             self.assertEqual(self.request(port, "GET", "/nope")[:2], (404, {"error": "Endpoint not found"}))
             self.assertEqual(self.request(port, "DELETE", "/v1/status")[0], 404)
+            self.assertEqual(self.request(port, "PUT", "/v1/status")[0], 404)
 
     def test_query_string_is_ignored_for_routing(self):
         with self.serve() as port:
@@ -316,6 +337,35 @@ class AuthTests(ControlServerTestCase):
             self.assertEqual(self.request(port, "GET", "/v1/health", headers={"X-API-Key": "two-longer"})[0], 200)
 
 
+class PauseTests(ControlServerTestCase):
+    def paused(self):
+        return (self.tmp / "expressvpn" / "paused").exists()
+
+    def test_disconnect_pauses_until_connect(self):
+        with self.serve() as port:
+            self.request(port, "POST", "/v1/disconnect")
+            self.assertTrue(self.paused())
+            self.assertTrue(self.request(port, "GET", "/v1/status")[1]["paused"])
+            self.request(port, "POST", "/v1/connect", {"server": "uk-london"})
+            self.assertFalse(self.paused())
+            self.assertFalse(self.request(port, "GET", "/v1/status")[1]["paused"])
+
+    def test_gluetun_stop_and_start_toggle_pause(self):
+        with self.serve() as port:
+            self.request(port, "PUT", "/v1/vpn/status", {"status": "stopped"})
+            self.assertTrue(self.paused())
+            self.request(port, "PUT", "/v1/vpn/status", {"status": "running"})
+            self.assertFalse(self.paused())
+
+    def test_failed_disconnect_does_not_pause(self):
+        self.state.write_text(json.dumps({"region": "smart", "protocol": "auto", "allowlan": "true", "disconnect_fails": True}))
+        with self.serve() as port:
+            body = self.request(port, "POST", "/v1/disconnect")[1]
+            self.assertEqual((body["success"], body["paused"]), (False, False))
+            self.assertEqual(self.request(port, "PUT", "/v1/vpn/status", {"status": "stopped"})[0], 500)
+        self.assertFalse(self.paused())
+
+
 class StartupTests(ControlServerTestCase):
     def startup_problem(self, environ, config=None):
         return control_server.AuthConfig(str(config or self.tmp / "missing.toml"), environ).startup_problem()
@@ -348,6 +398,7 @@ class EndpointTests(ControlServerTestCase):
             body,
             {
                 "connected": True,
+                "paused": False,
                 "server": "smart",
                 "ip": "10.0.0.2",
                 "status": "Connected to Smart (usa-new-york)\n\nProtocol in use: LightwayUdp",
@@ -358,7 +409,7 @@ class EndpointTests(ControlServerTestCase):
         self.state.write_text(json.dumps({"daemon_down": True}))
         with self.serve() as port:
             body = self.request(port, "GET", "/v1/status")[1]
-        self.assertEqual(body, {"connected": False, "server": "", "ip": "", "status": "ExpressVPN not running"})
+        self.assertEqual(body, {"connected": False, "paused": False, "server": "", "ip": "", "status": "ExpressVPN not running"})
 
     def test_vpn_status_and_settings(self):
         with self.serve() as port:
@@ -431,7 +482,8 @@ class EndpointTests(ControlServerTestCase):
     def test_disconnect(self):
         with self.serve() as port:
             self.assertEqual(
-                self.request(port, "POST", "/v1/disconnect")[1], {"success": True, "message": "Disconnected"}
+                self.request(port, "POST", "/v1/disconnect")[1],
+                {"success": True, "message": "Disconnected", "paused": True},
             )
 
     def test_dns(self):
@@ -445,20 +497,75 @@ class EndpointTests(ControlServerTestCase):
             )
             self.assertEqual(self.request(port, "GET", "/v1/dns/status")[1], {"status": "running"})
 
-    def test_public_ip(self):
-        responses = {
-            "https://ipinfo.io": json.dumps({"ip": "1.2.3.4", "country": "US", "city": "NYC", "org": "AS1"}),
-            "https://ipinfo.io/ip": "5.6.7.8\n",
-        }
-        fake_fetch = unittest.mock.patch.object(control_server, "fetch", lambda url, headers=None: responses[url])
+
+    def fake_ipinfo(self, json_body):
+        calls = []
+
+        def fetch(url, headers=None):
+            calls.append((url, headers or {}))
+            return {"https://ipinfo.io/json": json_body, "https://ipinfo.io/ip": "5.6.7.8\n"}[url]
+
+        return unittest.mock.patch.object(control_server, "fetch", fetch), calls
+
+    def test_public_ip_uses_gluetun_field_names(self):
+        fake_fetch, _ = self.fake_ipinfo(json.dumps(IPINFO))
         with fake_fetch, self.serve() as port:
-            self.assertEqual(self.request(port, "GET", "/v1/publicip/ip")[1], {"public_ip": "5.6.7.8"})
-            with unittest.mock.patch.dict(os.environ, {"BEARER": "token"}):
-                body = self.request(port, "GET", "/v1/ip")[1]
+            body = self.request(port, "GET", "/v1/publicip/ip")[1]
+        self.assertEqual(
+            body,
+            {
+                "public_ip": "1.2.3.4",
+                "region": "North Holland",
+                "country": "NL",
+                "city": "Amsterdam",
+                "location": "52.3740,4.8897",
+                "organization": "AS1 Example",
+                "postal_code": "1012",
+                "timezone": "Europe/Amsterdam",
+            },
+        )
+
+    def test_public_ip_details_and_bearer(self):
+        fake_fetch, calls = self.fake_ipinfo(json.dumps(IPINFO))
+        with fake_fetch, self.serve() as port, unittest.mock.patch.dict(os.environ, {"BEARER": "token"}):
+            body = self.request(port, "GET", "/v1/ip")[1]
         self.assertEqual(
             {k: body[k] for k in ("ip", "country", "city", "organization")},
-            {"ip": "1.2.3.4", "country": "US", "city": "NYC", "organization": "AS1"},
+            {"ip": "1.2.3.4", "country": "NL", "city": "Amsterdam", "organization": "AS1 Example"},
         )
+        self.assertEqual(calls[0][1].get("Authorization"), "Bearer token")
+
+    def test_public_ip_falls_back_to_plain_ip(self):
+        fake_fetch, _ = self.fake_ipinfo("")
+        with fake_fetch, self.serve() as port:
+            body = self.request(port, "GET", "/v1/publicip/ip")[1]
+        self.assertEqual((body["public_ip"], body["country"]), ("5.6.7.8", ""))
+
+    def test_put_vpn_status_stopped_disconnects(self):
+        with self.serve() as port:
+            self.assertEqual(
+                self.request(port, "PUT", "/v1/vpn/status", {"status": "stopped"})[:2], (200, {"outcome": "stopped"})
+            )
+        self.assertIn("disconnect", self.ctl_calls())
+
+    def test_put_vpn_status_running_connects_in_background(self):
+        self.state.write_text(json.dumps({"region": "uk-london", "protocol": "auto", "allowlan": "true"}))
+        with self.serve() as port:
+            self.assertEqual(
+                self.request(port, "PUT", "/v1/vpn/status", {"status": "running"})[:2],
+                (200, {"outcome": "connecting"}),
+            )
+            for _ in range(50):
+                if "connect uk-london" in self.ctl_calls():
+                    break
+                time.sleep(0.1)
+        self.assertIn("connect uk-london", self.ctl_calls())
+
+    def test_put_vpn_status_rejects_other_values(self):
+        with self.serve() as port:
+            self.assertEqual(self.request(port, "PUT", "/v1/vpn/status", {"status": "paused"})[0], 400)
+            self.assertEqual(self.request(port, "PUT", "/v1/vpn/status")[0], 400)
+        self.assertEqual([call for call in self.ctl_calls() if "connect" in call], [])
 
     def test_dns_leak(self):
         script = self.tmp / "dnsleak.sh"

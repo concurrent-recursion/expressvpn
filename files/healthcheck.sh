@@ -32,8 +32,21 @@ notify_healthcheck() {
 }
 
 main() {
+    if [[ -f /tmp/expressvpn/paused ]]; then
+        echo "VPN paused through the control API"
+        exit 0
+    fi
+
     local failure_flag="/tmp/expressvpn/reconnect-failure.flag"
     if [[ -f "${failure_flag}" ]]; then
+        notify_healthcheck "/fail" || true
+        exit 1
+    fi
+
+    local state
+    state=$(timeout 5s expressvpnctl get connectionstate 2>/dev/null || true)
+    if [[ "${state}" != "Connected" ]]; then
+        echo "VPN not connected (state: ${state:-no response from expressvpnctl})"
         notify_healthcheck "/fail" || true
         exit 1
     fi

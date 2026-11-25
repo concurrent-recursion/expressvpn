@@ -2,7 +2,7 @@
 
 > WARNING: If you are upgrading from an earlier version of this container, read this README carefully, especially the sections "Network Lock and LAN Access" and "Control Server API" (the control server now requires authentication).
 
-Container based on [polkaned/expressvpn](https://github.com/polkaned/dockerfiles/tree/master/expressvpn) with additional features and automation.
+This is a fork of [Misioslav/expressvpn](https://github.com/Misioslav/expressvpn), which is itself a fork of [polkaned/expressvpn](https://github.com/polkaned/dockerfiles/tree/master/expressvpn). It builds on both with additional features and automation.
 
 ## Table of Contents
 
@@ -14,6 +14,7 @@ Container based on [polkaned/expressvpn](https://github.com/polkaned/dockerfiles
 - [Network Lock and LAN Access](#network-lock-and-lan-access)
 - [SOCKS5 Proxy](#socks5-proxy)
 - [Control Server API](#control-server-api)
+- [Home Assistant](#home-assistant)
 - [Prometheus Metrics](#prometheus-metrics)
 - [Healthcheck](#healthcheck)
 - [DNS Leak Check](#dns-leak-check)
@@ -31,6 +32,7 @@ Container based on [polkaned/expressvpn](https://github.com/polkaned/dockerfiles
 - SOCKS5 proxy (microsocks) with auth and whitelist support.
 - Prometheus metrics exporter with `/metrics` or custom `.cgi` path.
 - Optional control server API to query status and control connections.
+- Home Assistant package and blueprint, plus compatibility with Gluetun integrations.
 - Healthcheck with optional DDNS/IP validation and healthchecks.io support.
 - DNS whitelist for custom resolvers.
 - Built on `debian:trixie-slim` (amd64) with updated system packages.
@@ -166,6 +168,12 @@ The supervision loop writes `/tmp/expressvpn/reconnect-failure.flag` when
 built-in healthcheck reads that flag and reports `/fail`, which makes Docker
 mark the container as unhealthy until the VPN reconnects and clears the flag.
 
+### Pausing
+
+Disconnecting through the control server (`POST /v1/disconnect`, or `PUT /v1/vpn/status` with `stopped`) pauses the VPN. It writes `/tmp/expressvpn/paused`, and while that file exists the supervision loop doesn't reconnect and the healthcheck reports healthy. The next connect through the control server (`POST /v1/connect`, or `PUT /v1/vpn/status` with `running`) clears the pause. Restarting the container also clears it and connects as usual.
+
+With `NETWORK=on` (the default), Network Lock keeps blocking traffic while paused. With it off, traffic goes out unprotected until you reconnect.
+
 ## Protocols
 
 Supported values for `PROTOCOL`:
@@ -209,20 +217,21 @@ Enable the control API with:
 
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| GET | /v1/status | Connection status, server, IP |
+| GET | /v1/status | Connection status, whether it's paused, server, IP |
 | GET | /v1/vpn/status | VPN status (`running`/`stopped`) |
+| PUT | /v1/vpn/status | Connect, or disconnect and pause (JSON: `{"status": "running"}` or `{"status": "stopped"}`); connecting continues in the background |
 | GET | /v1/vpn/settings | VPN settings (protocol, region, allow_lan) |
 | POST | /v1/vpn/settings | Update VPN settings (protocol, region, allow_lan) |
 | GET | /v1/servers | List available regions |
-| GET | /v1/ip | Public IP info (uses `BEARER` if set) |
-| GET | /v1/publicip/ip | Public IP (`{"public_ip":"x.x.x.x"}`) |
+| GET | /v1/ip | Public IP, country, city and organization from ipinfo.io (uses `BEARER` if set) |
+| GET | /v1/publicip/ip | Public IP and location in Gluetun's format (`public_ip`, `region`, `country`, `city`, `location`, `organization`, `postal_code`, `timezone`) |
 | GET | /v1/dns | Resolver info and `/etc/resolv.conf` |
 | GET | /v1/dns/status | DNS status (`running`/`stopped`) |
 | GET | /v1/dnsleak | DNS leak test result |
 | GET | /v1/speedtest | Cloudflare speed test (`cloudflare-speed-cli --json`) |
 | GET | /v1/health | API health check |
 | POST | /v1/connect | Connect to server (JSON: `{ "server": "smart" }`) |
-| POST | /v1/disconnect | Disconnect from VPN |
+| POST | /v1/disconnect | Disconnect and pause automatic reconnection until the next connect (see [Pausing](#pausing)) |
 
 The speed test endpoint uses `cloudflare-speed-cli` by kavehtehrani:
 https://github.com/kavehtehrani/cloudflare-speed-cli
@@ -314,6 +323,7 @@ If the embedded `httpd` cannot bind the port, a socat fallback server is started
 ### Exported metrics
 
 - `expressvpn_connection_status` (0/1)
+- `expressvpn_paused` (0/1)
 - `expressvpn_connection_state{state}`
 - `expressvpn_connection_uptime_seconds`
 - `expressvpn_last_state_change_timestamp_seconds`
@@ -350,6 +360,52 @@ scrape_configs:
 An example Grafana dashboard is provided at [`example/expressvpn-grafana-dashboard.json`](example/expressvpn-grafana-dashboard.json).
 Import it in Grafana and select your Prometheus datasource to view all exported metrics.
 
+## Home Assistant
+
+There are two ways to bring the container into Home Assistant, and they work side by side. Both use the control server, so enable it with an API key role:
+
+```yaml
+    environment:
+      - CONTROL_SERVER=on
+      - CONTROL_AUTH_TYPE=api_key
+      - CONTROL_API_KEY=a-long-random-key
+```
+
+A disconnect from Home Assistant pauses the VPN until the next connect (see [Pausing](#pausing)).
+
+### Package and blueprint
+
+[`homeassistant/packages/expressvpn.yaml`](homeassistant/packages/expressvpn.yaml) covers the whole API. It adds:
+
+- sensors for connection state, pause state, server, VPN IP, region, and public IP with location
+- buttons to reconnect, disconnect, and run the speed and DNS leak tests
+- a protocol select and a LAN access switch
+- an `ExpressVPN connect` script that takes a region
+- download, upload, latency and DNS leak sensors that update when their test buttons are pressed
+
+The speed test takes up to two minutes, so it never runs on a schedule or at startup.
+
+1. Copy the file into your Home Assistant config as `packages/expressvpn.yaml`, and load packages in `configuration.yaml`:
+
+   ```yaml
+   homeassistant:
+     packages: !include_dir_named packages
+   ```
+
+2. Add the API key to `secrets.yaml`:
+
+   ```yaml
+   expressvpn_api_key: a-long-random-key
+   ```
+
+3. Replace every `http://expressvpn:8000` in the package with an address Home Assistant can reach, then restart Home Assistant.
+
+[`homeassistant/blueprints/automation/expressvpn/vpn_disconnected.yaml`](homeassistant/blueprints/automation/expressvpn/vpn_disconnected.yaml) is an automation blueprint for when the VPN stays disconnected. After a delay you choose, it asks the container to reconnect and runs any actions you add, such as a notification. Import it from **Settings → Automations & Scenes → Blueprints → Import Blueprint** with the file's GitHub URL, or copy it to `blueprints/automation/expressvpn/` in your config. Reconnecting needs the package installed.
+
+### Gluetun integrations
+
+`GET /v1/vpn/status`, `PUT /v1/vpn/status` and `GET /v1/publicip/ip` match Gluetun's control server, so the [gluetun_cc](https://github.com/madcowGit/gluetun_cc) integration from HACS works with it too. It gives a VPN on/off switch, a VPN status sensor, public IP and location sensors, and a map tracker for the exit location. Add it in HACS as a custom repository. Then set its base URL to the control server (for example `http://192.168.1.10:8000`) and its API key to `CONTROL_API_KEY`.
+
 ## Healthcheck
 
 The container healthcheck runs every 2 minutes.
@@ -358,7 +414,7 @@ The container healthcheck runs every 2 minutes.
 - Optional `BEARER` (ipinfo.io token) improves reliability.
 - Optional `HEALTHCHECK` posts status to healthchecks.io.
 
-If `DDNS` or `IP` are not set, the healthcheck is always healthy.
+The healthcheck fails when the VPN isn't connected, or when the supervision loop has flagged repeated reconnect failures. When the VPN is [paused](#pausing), it passes without checking anything and sends nothing to healthchecks.io.
 
 ## DNS Leak Check
 
