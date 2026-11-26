@@ -1,0 +1,9 @@
+ignore:
+  # cloudflare-speed-cli is a prebuilt upstream release (1.0.12 is the latest). The bug is a panic while parsing a
+  # malformed CRL, and the speed test never configures CRLs. The rule is pinned to this crate version, so it stops
+  # applying once a release moves past it.
+  - vulnerability: GHSA-82j2-j2ch-gfr8
+    package:
+      name: rustls-webpki
+      version: 0.103.9
+    reason: cloudflare-speed-cli never loads CRLs; waiting on an upstream release

@@ -313,6 +313,41 @@ For API key auth, send the key with:
 curl -H "X-API-Key: your-secret-api-key" http://localhost:8000/v1/status
 ```
 
+### Keeping the API private
+
+The control server only speaks plain HTTP. Basic auth passwords are just base64-encoded and API keys are sent as they are, so anyone who can see the traffic can read and reuse them. The server doesn't throttle failed logins either. Run it one of two ways:
+
+- **On a trusted network.** Only let things you control reach the port, such as containers in the same Compose project or a home LAN segment. Never forward it from the internet. If only other containers use it, drop the `8000:8000` mapping.
+- **Behind a reverse proxy.** Let Caddy, Traefik, nginx or similar handle HTTPS and forward to the control port over the Docker network. Don't publish port 8000 on the host, so the proxy is the only way in. Many proxies can also rate-limit or add their own authentication.
+
+With Caddy, for example:
+
+```yaml
+services:
+  expressvpn:
+    # as in the Compose example above, but without the 8000:8000 port mapping
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - 443:443
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+
+volumes:
+  caddy_data:
+```
+
+```caddyfile
+vpn.example.com {
+	reverse_proxy expressvpn:8000
+}
+```
+
+`CONTROL_IP` has to stay `0.0.0.0` so the proxy can reach the server from another container. Network Lock only opens the port to traffic that doesn't come through the VPN tunnel, so nothing on the VPN side can reach it.
+
 ### Example usage
 
 Update VPN settings:
@@ -514,6 +549,14 @@ The image only keeps the parts of ExpressVPN a headless container uses. The buil
 docker buildx build --platform linux/amd64 --load -t expressvpn:local .
 sbom/generate.sh expressvpn:local expressvpn.spdx.json
 ```
+
+CI then scans the SBOM with Grype and saves the findings as the `grype.json` artifact, with a summary on the run page. The build fails if a fix is available for a high or critical vulnerability in something this image controls: the Debian packages, microsocks, cloudflare-speed-cli and the libraries compiled into it. Anything under `/opt/expressvpn`, meaning ExpressVPN's own programs and the Go, Rust, OpenVPN, Unbound, Qt and ICU code they bundle, can only be fixed by a new ExpressVPN release. Those findings are listed but don't fail the build. Findings accepted on purpose are recorded in `.grype.yaml` with a reason.
+
+```bash
+sbom/scan.py expressvpn.spdx.json grype.json
+```
+
+Renovate keeps the pinned GitHub Actions, tool images, cloudflare-speed-cli and microsocks up to date with pull requests.
 
 ## Download
 

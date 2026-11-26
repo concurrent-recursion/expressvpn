@@ -1,0 +1,44 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Tool images pinned in the lint, SBOM and scan scripts",
+      "managerFilePatterns": ["/^lint\\.sh$/", "/^sbom/[^/]+\\.(sh|py)$/"],
+      "matchStrings": ["_IMAGE\\s*=\\s*\"(?<depName>[^\":]+):(?<currentValue>[^\"]+)\""],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "cloudflare-speed-cli release; the PR's build fails until CLOUDFLARE_SPEED_CLI_SHA256 is updated",
+      "managerFilePatterns": ["/^Dockerfile$/"],
+      "matchStrings": ["ARG CLOUDFLARE_SPEED_CLI_VERSION=\"(?<currentValue>[^\"]+)\""],
+      "depNameTemplate": "kavehtehrani/cloudflare-speed-cli",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^v(?<version>.+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "microsocks tracks master because its last tag predates fixes we need",
+      "managerFilePatterns": ["/^Dockerfile$/"],
+      "matchStrings": ["ARG MICROSOCKS_COMMIT=\"(?<currentDigest>[0-9a-f]{40})\""],
+      "depNameTemplate": "microsocks",
+      "packageNameTemplate": "https://github.com/rofl0r/microsocks",
+      "currentValueTemplate": "master",
+      "datasourceTemplate": "git-refs"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "Tests run on the Python that Debian ships in the image",
+      "matchManagers": ["github-actions"],
+      "matchDepNames": ["python"],
+      "enabled": false
+    },
+    {
+      "matchDepNames": ["kavehtehrani/cloudflare-speed-cli"],
+      "prBodyNotes": ["Update `CLOUDFLARE_SPEED_CLI_SHA256` in the Dockerfile from the release's `.sha256` asset before merging."]
+    }
+  ]
+}
