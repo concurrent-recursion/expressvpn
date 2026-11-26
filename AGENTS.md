@@ -24,9 +24,15 @@ Running needs `--cap-add=NET_ADMIN --cap-add=SYS_PTRACE --device=/dev/net/tun` a
 python3 -m unittest discover -s tests
 python3 -m unittest tests.test_control_server.AuthTests.test_toml_roles
 python3 -m unittest tests.test_healthcheck
+python3 -m unittest tests.test_shell_scripts.SupervisorTests
+tests/run-firewall-tests.sh
 ```
 
 The healthcheck tests patch its flag paths and network calls; the control server tests start the server on a random local port with stub `expressvpnctl` and `cloudflare-speed-cli` executables on `PATH`, so they need no container or network.
+
+The Bash scripts are tested from Python too. `tests/shell_harness.py` copies `files/` into a temp directory and puts stubs for `expressvpnctl`, `iptables` (which keeps rule state), `ip`, `service`, `setpriv`, `uname`, `microsocks`, `busybox` and `socat` on `PATH`; every stub logs its calls. `test_shell_scripts.py` sources `start.sh` (it only runs `main` when executed, not sourced), repoints its path variables (`APP_DIR`, `PAUSE_FLAG`, `FAILURE_FLAG`, `VPN_INTERFACE_DIR` and so on) into the harness, and runs single functions; `metrics.cgi` and `metrics-server.sh` take `METRICS_*`/`PAUSE_FLAG` environment overrides for the same reason. Keep new hardcoded paths in those top-level variables so tests can redirect them.
+
+`tests/test_firewall.py` checks the iptables rules against the real kernel: network namespaces stand in for a LAN client, a `tun7` tunnel peer and two DNS servers, and the tests send real TCP and UDP traffic under a Network Lock-style drop policy. It needs root and namespaces, so it skips everywhere except inside the container `tests/run-firewall-tests.sh` starts (`NET_ADMIN`, `SYS_ADMIN`, unconfined AppArmor, same Debian release as the image). CI runs it as the `firewall` job.
 
 Runs pinned ShellCheck, Ruff, and Hadolint containers over every `*.sh`/`*.cgi` file, the Python code, and the `Dockerfile`; CI (`.github/workflows/lint.yml`) runs the same script plus the unit tests, and both must pass clean. `files/dnsleaktest.sh` is vendored from macvk/dnsleaktest and deliberately excluded: its unquoted `${curl_interface}` relies on word splitting. Hadolint config is in `.hadolint.yaml` (DL3008 apt pinning is ignored). Silence a ShellCheck finding with an inline `# shellcheck disable=SCxxxx` only when the code is intentionally that way.
 

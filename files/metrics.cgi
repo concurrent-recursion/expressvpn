@@ -9,8 +9,11 @@ echo
 trim() { sed 's/^[[:space:]]*//;s/[[:space:]]*$//'; }
 
 # Simple state tracking to support counters across scrapes.
-state_file="/tmp/expressvpn-metrics.state"
-state_lock="/tmp/expressvpn-metrics.lock"
+# The overrides exist for the tests.
+state_file="${METRICS_STATE_FILE:-/tmp/expressvpn-metrics.state}"
+state_lock="${METRICS_STATE_LOCK:-/tmp/expressvpn-metrics.lock}"
+pause_flag="${PAUSE_FLAG:-/tmp/expressvpn/paused}"
+net_root="${METRICS_SYSFS_NET:-/sys/class/net}"
 
 last_state=""
 last_state_ts=0
@@ -125,7 +128,7 @@ fi
 # 3) Detect VPN interface (default to tun0, else first tun*)
 vpn_if="${METRICS_VPN_IF:-}"
 if [[ -z "$vpn_if" ]]; then
-  if [[ -d /sys/class/net/tun0 ]]; then
+  if [[ -d "${net_root}/tun0" ]]; then
     vpn_if="tun0"
   else
     vpn_if=$(ip -o link show | awk -F': ' '/tun[0-9]+/ {print $2; exit}' || true)
@@ -135,7 +138,7 @@ fi
 # 4) Emit metrics
 # Connection metrics
 echo "expressvpn_connection_status ${connected}"
-if [[ -f /tmp/expressvpn/paused ]]; then
+if [[ -f "${pause_flag}" ]]; then
   echo "expressvpn_paused 1"
 else
   echo "expressvpn_paused 0"
@@ -154,19 +157,21 @@ printf 'expressvpn_vpn_ip_info{ip="%s"} 1\n' "${vpn_ip_label//\"/\\\"}"
 printf 'expressvpn_public_ip_info{ip="%s"} 1\n' "${public_ip_label//\"/\\\"}"
 
 # Interface metrics (only if detected)
-if [[ -n "$vpn_if" && -d "/sys/class/net/$vpn_if/statistics" ]]; then
-  rx_bytes=$(cat "/sys/class/net/$vpn_if/statistics/rx_bytes" 2> /dev/null || echo 0)
-  tx_bytes=$(cat "/sys/class/net/$vpn_if/statistics/tx_bytes" 2> /dev/null || echo 0)
-  rx_pkts=$(cat "/sys/class/net/$vpn_if/statistics/rx_packets" 2> /dev/null || echo 0)
-  tx_pkts=$(cat "/sys/class/net/$vpn_if/statistics/tx_packets" 2> /dev/null || echo 0)
-  rx_errors=$(cat "/sys/class/net/$vpn_if/statistics/rx_errors" 2> /dev/null || echo 0)
-  tx_errors=$(cat "/sys/class/net/$vpn_if/statistics/tx_errors" 2> /dev/null || echo 0)
-  rx_dropped=$(cat "/sys/class/net/$vpn_if/statistics/rx_dropped" 2> /dev/null || echo 0)
-  tx_dropped=$(cat "/sys/class/net/$vpn_if/statistics/tx_dropped" 2> /dev/null || echo 0)
-  mtu=$(cat "/sys/class/net/$vpn_if/mtu" 2> /dev/null || echo 0)
-  operstate=$(cat "/sys/class/net/$vpn_if/operstate" 2> /dev/null || echo "")
+if [[ -n "$vpn_if" && -d "${net_root}/$vpn_if/statistics" ]]; then
+  rx_bytes=$(cat "${net_root}/$vpn_if/statistics/rx_bytes" 2> /dev/null || echo 0)
+  tx_bytes=$(cat "${net_root}/$vpn_if/statistics/tx_bytes" 2> /dev/null || echo 0)
+  rx_pkts=$(cat "${net_root}/$vpn_if/statistics/rx_packets" 2> /dev/null || echo 0)
+  tx_pkts=$(cat "${net_root}/$vpn_if/statistics/tx_packets" 2> /dev/null || echo 0)
+  rx_errors=$(cat "${net_root}/$vpn_if/statistics/rx_errors" 2> /dev/null || echo 0)
+  tx_errors=$(cat "${net_root}/$vpn_if/statistics/tx_errors" 2> /dev/null || echo 0)
+  rx_dropped=$(cat "${net_root}/$vpn_if/statistics/rx_dropped" 2> /dev/null || echo 0)
+  tx_dropped=$(cat "${net_root}/$vpn_if/statistics/tx_dropped" 2> /dev/null || echo 0)
+  mtu=$(cat "${net_root}/$vpn_if/mtu" 2> /dev/null || echo 0)
+  operstate=$(cat "${net_root}/$vpn_if/operstate" 2> /dev/null || echo "")
+  if_flags=$(cat "${net_root}/$vpn_if/flags" 2> /dev/null || echo 0)
   vpn_if_up=0
-  if [[ "$operstate" == "up" ]]; then
+  # tun devices have no carrier state, so the kernel reports operstate "unknown" even while they're up.
+  if [[ "$operstate" == "up" ]] || { [[ "$operstate" == "unknown" ]] && ((if_flags & 0x1)); }; then
     vpn_if_up=1
   fi
 

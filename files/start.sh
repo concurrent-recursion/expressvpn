@@ -14,6 +14,10 @@ SOCKS_RUN_USER="expressvpn-socks"
 METRICS_RUN_USER="expressvpn-metrics"
 METRICS_STATE_FILE="/tmp/expressvpn-metrics.state"
 METRICS_STATE_LOCK="/tmp/expressvpn-metrics.lock"
+FAILURE_FLAG="/tmp/expressvpn/reconnect-failure.flag"
+APP_DIR="/expressvpn"
+VPN_INTERFACE_DIR="/sys/class/net/tun0"
+UNPRIVILEGED_PORT_FILE="/proc/sys/net/ipv4/ip_unprivileged_port_start"
 
 as_user() {
     local user="$1"
@@ -23,7 +27,7 @@ as_user() {
 
 warn_if_privileged_port() {
     local port="$1" name="$2" unprivileged_start
-    unprivileged_start=$(cat /proc/sys/net/ipv4/ip_unprivileged_port_start 2>/dev/null || echo 1024)
+    unprivileged_start=$(cat "${UNPRIVILEGED_PORT_FILE}" 2>/dev/null || echo 1024)
     if (( port < unprivileged_start )); then
         log "Warning: ${name} port ${port} is below ${unprivileged_start}, the lowest port an unprivileged process may bind here; it will fail to start. Use a port of ${unprivileged_start} or higher."
     fi
@@ -227,7 +231,7 @@ connect_region() {
 
 configure_preferences() {
     set_protocol "${PROTOCOL:-lightwayudp}"
-    bash /expressvpn/uname.sh
+    bash "${APP_DIR}/uname.sh"
     if ! expressvpnctl set allowlan "${ALLOW_LAN:-true}" >/dev/null 2>&1; then
         log "Unable to set allowlan to ${ALLOW_LAN:-true}"
     fi
@@ -351,7 +355,7 @@ start_metrics_fallback() {
     local path="$2"
     local listen_addr="TCP-LISTEN:${port},reuseaddr,fork,max-children=16"
     local exec_cmd
-    printf -v exec_cmd 'env METRICS_EXPECTED_PATH=%q bash /expressvpn/metrics-server.sh' "$path"
+    printf -v exec_cmd 'env METRICS_EXPECTED_PATH=%q bash %q' "$path" "${APP_DIR}/metrics-server.sh"
     log "Starting metrics fallback server on port ${port} via socat as ${METRICS_RUN_USER}"
     as_user "${METRICS_RUN_USER}" socat -T30 "${listen_addr}" EXEC:"${exec_cmd}",pipes >>/tmp/metrics-socat.log 2>&1 &
     local socat_pid=$!
@@ -379,15 +383,16 @@ start_metrics_exporter() {
         exit 1
     fi
 
-    local dest="/expressvpn/www${path}"
+    local www="${APP_DIR}/www"
+    local dest="${www}${path}"
     local dest_dir
     dest_dir="$(dirname "$dest")"
 
     mkdir -p "${dest_dir}"
-    cp /expressvpn/metrics.cgi "${dest}"
+    cp "${APP_DIR}/metrics.cgi" "${dest}"
     chmod +x "${dest}"
 
-    cat <<'EOF' >/expressvpn/www/httpd.conf
+    cat <<'EOF' >"${www}/httpd.conf"
 *.cgi:/bin/bash
 EOF
 
@@ -401,7 +406,7 @@ EOF
     log "Starting metrics exporter on port ${port} path ${path} as ${METRICS_RUN_USER}"
     local err_log="/tmp/metrics-httpd.log"
     rm -f "${err_log}"
-    as_user "${METRICS_RUN_USER}" busybox httpd -f -p "0.0.0.0:${port}" -h /expressvpn/www -c /expressvpn/www/httpd.conf >"${err_log}" 2>&1 &
+    as_user "${METRICS_RUN_USER}" busybox httpd -f -p "0.0.0.0:${port}" -h "${www}" -c "${www}/httpd.conf" >"${err_log}" 2>&1 &
     local httpd_pid=$!
     sleep 1
     if ! kill -0 "${httpd_pid}" 2>/dev/null; then
@@ -417,7 +422,7 @@ start_control_server() {
         return
     fi
 
-    local auth_config="${AUTH_CONFIG:-/expressvpn/config.toml}"
+    local auth_config="${AUTH_CONFIG:-${APP_DIR}/config.toml}"
     local as_api_user=(setpriv "--reuid=${CONTROL_USER}" "--regid=${CONTROL_USER}" --init-groups --no-new-privs)
 
     # The API writes the pause flag here; the sticky bit stops it removing root's failure flag.
@@ -431,7 +436,7 @@ start_control_server() {
 
     log "Starting ExpressVPN control server on ${CONTROL_IP:-0.0.0.0}:${CONTROL_PORT:-8000} as ${CONTROL_USER}"
     "${as_api_user[@]}" env HOME="$(getent passwd "${CONTROL_USER}" | cut -d: -f6)" \
-        python3 /expressvpn/control-server.py &
+        python3 "${APP_DIR}/control-server.py" &
     allow_inbound_port "${CONTROL_PORT:-8000}"
 }
 
@@ -492,7 +497,7 @@ supervise_connection_loop() {
     local interval="${CONNECTION_CHECK_INTERVAL:-30}"
     local target
     local failure_threshold="${RECONNECT_FAILURE_THRESHOLD:-3}"
-    local failure_flag="/tmp/expressvpn/reconnect-failure.flag"
+    local failure_flag="${FAILURE_FLAG}"
     local failure_count=0
     mkdir -p "$(dirname "${failure_flag}")"
 
@@ -528,7 +533,7 @@ supervise_connection_loop() {
             paused=false
         fi
 
-        if ! check_connected || [[ ! -d /sys/class/net/tun0 ]]; then
+        if ! check_connected || [[ ! -d "${VPN_INTERFACE_DIR}" ]]; then
             target=$(reconnect_region)
             log "VPN down (missing tun0 or not connected). Attempting reconnect to ${target}..."
             if connect_region "${target}" >/dev/null 2>&1; then
@@ -603,4 +608,7 @@ main() {
     stop_supervisor
 }
 
-main "$@"
+# Sourcing (as the tests do) defines the functions without starting the container.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

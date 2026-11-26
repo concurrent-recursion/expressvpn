@@ -2,6 +2,7 @@
 set -euo pipefail
 
 EXPECTED_PATH="${METRICS_EXPECTED_PATH:-/metrics.cgi}"
+METRICS_CGI="${METRICS_CGI:-/expressvpn/metrics.cgi}"
 
 read_request_line() {
     local line
@@ -49,7 +50,7 @@ main() {
     fi
 
     local metrics
-    if ! metrics=$(bash /expressvpn/metrics.cgi 2>/dev/null | sed '1,2d'); then
+    if ! metrics=$(bash "${METRICS_CGI}" 2>/dev/null | sed '1,2d'); then
         send_response "500 Internal Server Error" "text/plain" "failed to generate metrics"
         exit 0
     fi
