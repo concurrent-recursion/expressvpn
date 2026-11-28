@@ -61,7 +61,7 @@ docker run \
   --env=CONTROL_AUTH_USER=admin \
   --env=CONTROL_AUTH_PASSWORD=changeme \
   --env=SOCKS=off \
-  misioslav/expressvpn \
+  concurrentrecursion/expressvpn \
   /bin/bash
 ```
 
@@ -87,7 +87,7 @@ services:
         condition: service_healthy
 
   expressvpn:
-    image: misioslav/expressvpn:latest
+    image: concurrentrecursion/expressvpn:latest
     container_name: expressvpn
     restart: unless-stopped
     ports:
@@ -558,8 +558,29 @@ sbom/scan.py expressvpn.spdx.json grype.json
 
 Renovate keeps the pinned GitHub Actions, tool images, cloudflare-speed-cli and microsocks up to date with pull requests.
 
+### Publishing
+
+Images are published to Docker Hub as `concurrentrecursion/expressvpn` by the Build workflow, and only after the vulnerability scan passes. Pushing a tag named after the ExpressVPN version in the Dockerfile triggers it. To rebuild the same ExpressVPN version, for example to pick up Debian security updates, add a `-<n>` suffix:
+
+```bash
+git tag v14.3.1.15429
+git push origin v14.3.1.15429
+
+git tag v14.3.1.15429-2
+git push origin v14.3.1.15429-2
+```
+
+Each release is tagged with the full tag name minus the `v`, the bare ExpressVPN version (which moves to the newest rebuild), and `latest`. A tag that doesn't match `EXPRESSVPN_VERSION` fails the build before anything is pushed. The workflow logs in as `concurrentrecursion` with a Docker Hub access token stored in the `DOCKERHUB_TOKEN` repository secret.
+
+To push from your own machine instead, which skips the SBOM and scan:
+
+```bash
+docker login -u concurrentrecursion
+./expressbuild.sh 14.3.1.15429 concurrentrecursion latest push
+```
+
 ## Download
 
 ```bash
-docker pull misioslav/expressvpn
+docker pull concurrentrecursion/expressvpn
 ```

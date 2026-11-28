@@ -4,7 +4,7 @@ This file provides guidance to coding agents (Claude Code via the `CLAUDE.md` sy
 
 ## What this is
 
-A Docker image (`misioslav/expressvpn`) that runs the ExpressVPN 14.x Linux CLI (`expressvpnctl`) headless, so other containers can share its network namespace (`--net=container:expressvpn` / `network_mode: service:expressvpn`). Runtime is Bash scripts plus standard-library Python for the control API (`files/control-server.py`) and the Docker healthcheck (`files/healthcheck.py`). `README.md` is the user-facing spec for every env var, endpoint, and metric, so keep it in sync when behavior changes.
+A Docker image (`concurrentrecursion/expressvpn` on Docker Hub) that runs the ExpressVPN 14.x Linux CLI (`expressvpnctl`) headless, so other containers can share its network namespace (`--net=container:expressvpn` / `network_mode: service:expressvpn`). Runtime is Bash scripts plus standard-library Python for the control API (`files/control-server.py`) and the Docker healthcheck (`files/healthcheck.py`). `README.md` is the user-facing spec for every env var, endpoint, and metric, so keep it in sync when behavior changes.
 
 ## Building
 
@@ -45,6 +45,8 @@ Runs pinned ShellCheck, Ruff, and Hadolint containers over every `*.sh`/`*.cgi` 
 ## SBOM
 
 `sbom/generate.sh <image> [output]` runs pinned Syft (Debian packages, Go modules), then `sbom/add_components.py` adds what Syft can't see as SPDX packages with CPEs and purls, so scanners like Grype can match them. The added packages are ExpressVPN (from `/usr/share/doc/expressvpn-container/components.json`, which the Dockerfile writes from its build args plus the installer's SHA-256), microsocks, cloudflare-speed-cli, ExpressVPN's bundled Qt, ICU, OpenVPN, Unbound and shadowsocks-libev (versions probed from the libraries and binaries in `/opt/expressvpn`; bundled OpenSSL only if a copy is present again), and the Rust crates whose source paths are compiled into `expressvpn-lightway-rs` and `cloudflare-speed-cli` (as `pkg:cargo` purls, contained by their program). The script fails if any version can't be determined, so an ExpressVPN layout change breaks CI instead of silently dropping components; update the probe regexes in `PROBE` when that happens. A new pinned component in the Dockerfile needs a manifest entry and a package in `build_packages`. `.github/workflows/build.yml` runs it on every push and uploads the result.
+
+On a `v*` tag push, `build.yml` also publishes to Docker Hub (`concurrentrecursion/expressvpn`, `DOCKERHUB_TOKEN` secret) once the scan passes. The tag must be `v<EXPRESSVPN_VERSION>` or `v<EXPRESSVPN_VERSION>-<n>`; a mismatch fails the job before the build. It pushes the tag without the `v`, the bare ExpressVPN version and `latest`.
 
 `sbom/scan.py <sbom> [report.json]` runs pinned Grype over the SBOM (`--only-fixed`, config `.grype.yaml`) and fails on high or critical findings in what we ship. A package counts as ExpressVPN's, so it's reported but never fails the scan, when its SPDX `sourceInfo` mentions `/opt/expressvpn`; that's why `add_components.py` records the source path for every package it adds. A package missing from the SBOM counts as ours. Accept a finding only with a `.grype.yaml` ignore rule that names the vulnerability, the package and its exact version, plus a `reason`, so the rule stops applying when the package moves on. `build.yml` runs the scan after uploading the SBOM and uploads `grype.json` even when the scan fails.
 

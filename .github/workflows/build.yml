@@ -7,11 +7,27 @@ on:
 permissions:
   contents: read
 
+env:
+  IMAGE: concurrentrecursion/expressvpn
+  RELEASE: ${{ startsWith(github.ref, 'refs/tags/v') }}
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check release tag
+        if: env.RELEASE == 'true'
+        run: |
+          version="$(awk -F'"' '/^ARG EXPRESSVPN_VERSION=/ { print $2 }' Dockerfile)"
+          case "${GITHUB_REF_NAME#v}" in
+            "${version}" | "${version}"-[0-9]*) ;;
+            *)
+              echo "::error::Tag ${GITHUB_REF_NAME} must be v${version} or v${version}-<n> to match EXPRESSVPN_VERSION"
+              exit 1
+              ;;
+          esac
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -44,3 +60,33 @@ jobs:
           name: grype.json
           path: grype.json
           if-no-files-found: ignore
+
+      - name: Log in to Docker Hub
+        if: env.RELEASE == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: concurrentrecursion
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Image tags
+        id: meta
+        if: env.RELEASE == 'true'
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          flavor: latest=false
+          tags: |
+            type=match,pattern=v(.*),group=1
+            type=match,pattern=v([0-9.]+),group=1
+            type=raw,value=latest
+
+      - name: Push image
+        if: env.RELEASE == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
